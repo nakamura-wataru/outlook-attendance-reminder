@@ -102,8 +102,10 @@
 - (void)updateManagerLayout {}
 @end
 @interface ManagerWindowProbe : ScheduleWindowProbe
+@property NSDictionary *submittedOutlook;
 @end
 @implementation ManagerWindowProbe
+- (void)authorizeMeetings:(NSDictionary *)link { self.submittedOutlook = link; }
 - (void)runCommand:(NSString *)command input:(NSString *)input completion:(void (^)(BOOL, NSString *))completion {
     if ([command isEqualToString:@"ensure"]) completion(YES, @"");
     else [super runCommand:command input:input completion:completion];
@@ -146,8 +148,101 @@ static void CheckSummaryAlignment(ReminderController *manager) {
         }
     }
 }
+@interface MeetingPersonProbe : NSObject
+@property (getter=isCurrentUser) BOOL currentUser;
+@property EKParticipantType participantType;
+@property EKParticipantStatus participantStatus;
+@property EKParticipantRole participantRole;
+@property NSString *name;
+@property NSURL *URL;
+@end
+@implementation MeetingPersonProbe
+@end
+
+@interface MeetingEventProbe : NSObject
+@property (getter=isAllDay) BOOL allDay;
+@property EKEventStatus status;
+@property NSDate *startDate;
+@property NSString *title;
+@property NSString *calendarItemExternalIdentifier;
+@property NSString *eventIdentifier;
+@property NSArray *attendees;
+@property MeetingPersonProbe *organizer;
+@end
+@implementation MeetingEventProbe
+- (NSComparisonResult)compareStartDateWithEvent:(MeetingEventProbe *)other { return [self.startDate compare:other.startDate]; }
+@end
+
+@interface MeetingStoreProbe : NSObject
+@property NSArray *events;
+@end
+@implementation MeetingStoreProbe
+- (NSArray *)calendarsForEntityType:(EKEntityType)type { return @[@{@"type": @(EKCalendarTypeExchange)}]; }
+- (NSPredicate *)predicateForEventsWithStartDate:(NSDate *)start endDate:(NSDate *)end calendars:(NSArray *)calendars { return [NSPredicate predicateWithValue:YES]; }
+- (NSArray *)eventsMatchingPredicate:(NSPredicate *)predicate { return self.events; }
+@end
+
+static void CheckMeetings(void) {
+    MeetingPersonProbe *me = [MeetingPersonProbe new]; me.currentUser = YES; me.name = @"自分";
+    MeetingPersonProbe *other = [MeetingPersonProbe new]; other.name = @"Brook"; other.URL = [NSURL URLWithString:@"mailto:brook@room.example"];
+    MeetingPersonProbe *room = [MeetingPersonProbe new]; room.name = @"設備";
+    MeetingEventProbe *event = [MeetingEventProbe new]; event.organizer = me;
+    EKEvent *record = (EKEvent *)event;
+    event.attendees = @[me]; Check(!IsMeeting(record), @"Self only is a personal appointment");
+    event.attendees = @[room]; room.participantType = EKParticipantTypeRoom;
+    Check(!IsMeeting(record), @"A typed room alone is not a meeting");
+    room.participantType = EKParticipantTypeResource;
+    Check(!IsMeeting(record), @"Equipment does not count as a person");
+    room.participantType = EKParticipantTypeUnknown;
+    for (NSString *name in @[@"Room", @"RoomA", @"MeetingRoom-1", @"TokyoRoomA", @"東京 会議室", @"ＲＯＯＭ １"]) {
+        room.name = name; Check(!IsMeeting(record), @"Room labels are excluded even without a provider type");
+    }
+    room.name = @"東京"; room.URL = [NSURL URLWithString:@"mailto:room-1@example.invalid"];
+    Check(!IsMeeting(record), @"Room mailbox aliases are excluded");
+    MeetingPersonProbe *selfAlias = [MeetingPersonProbe new]; selfAlias.name = @"Owner"; selfAlias.URL = [NSURL URLWithString:@"mailto:ME@example.invalid"];
+    me.URL = [NSURL URLWithString:@"mailto:me@example.invalid"]; event.attendees = @[room, selfAlias];
+    Check(!IsMeeting(record), @"An unmarked duplicate of the organizer does not count as another person");
+    event.attendees = @[room, other]; Check(IsMeeting(record), @"A room alongside a person still qualifies");
+    event.attendees = @[me]; event.organizer = other; Check(IsMeeting(record), @"A one-to-one invitation counts its organizer");
+    me.participantStatus = EKParticipantStatusDeclined; Check(!IsMeeting(record), @"Declining the invitation suppresses the reminder");
+    me.participantStatus = EKParticipantStatusAccepted;
+    event.attendees = @[other]; Check(!IsMeeting(record), @"Meetings on other people's shared calendars are ignored");
+    event.attendees = @[me]; event.allDay = YES; Check(!IsMeeting(record), @"Skip all-day events"); event.allDay = NO;
+    event.status = EKEventStatusCanceled; Check(!IsMeeting(record), @"Skip cancelled events"); event.status = EKEventStatusConfirmed;
+
+    NSDate *now = [NSDate dateWithTimeIntervalSince1970:1800000000];
+    event.startDate = [now dateByAddingTimeInterval:300]; event.title = @"開発定例"; event.calendarItemExternalIdentifier = @"series";
+    MeetingStoreProbe *store = [MeetingStoreProbe new]; store.events = @[event, event];
+    NSString *suite = [@"meeting-reminder-test-" stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
+    __block NSUInteger attempts = 0;
+    BOOL (^send)(UNNotificationRequest *) = ^BOOL(UNNotificationRequest *request) {
+        attempts++;
+        Check([request.content.body isEqual:@"開発定例"] && [request.content.title containsString:@"開始"], @"System notification contains subject and start time");
+        return attempts > 1;
+    };
+    EKEventStore *calendar = (EKEventStore *)store;
+    int (^deliver)(NSDate *) = ^int(NSDate *when) {
+        NSArray *targets = UpcomingMeetings(calendar, when, MeetingLeadTime, @{});
+        return DeliverMeetingReminders(targets, when, defaults, send);
+    };
+    Check(deliver([now dateByAddingTimeInterval:-1]) == 0 && attempts == 0, @"Wait until five minutes before the start");
+    Check(deliver(now) != 0 && attempts == 1, @"A failed system submission is retriable");
+    Check(deliver(now) == 0 && attempts == 2, @"Retry and send each occurrence once");
+    deliver([now dateByAddingTimeInterval:60]);
+    Check(attempts == 2, @"Duplicate copies and later polling do not send twice");
+    event.startDate = [now dateByAddingTimeInterval:86400];
+    deliver([event.startDate dateByAddingTimeInterval:-60]);
+    Check(attempts == 3, @"A later occurrence can notify on wake before it starts");
+    event.startDate = now;
+    deliver(now);
+    Check(attempts == 3, @"A past or already-started occurrence is not sent on wake");
+    [defaults removePersistentDomainForName:suite];
+    puts("PASS: meeting participants, room filters, recurrence, timing and retry through the notification path");
+}
 int main(void) {
     @autoreleasepool {
+        CheckMeetings();
         OverviewProbe *overview = [[OverviewProbe alloc] init];
         NSString *fixtureRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"attendance-native-test-" stringByAppendingString:NSUUID.UUID.UUIDString]];
         [NSFileManager.defaultManager createDirectoryAtPath:fixtureRoot withIntermediateDirectories:YES attributes:nil error:nil];
@@ -177,6 +272,10 @@ int main(void) {
         Check(overview.nextReminderDate.hidden && [overview.nextReminderTitle.stringValue containsString:@"設定後"], @"Unconfigured schedules hide the previous reminder time");
         view[@"configured"] = @YES; view[@"enabled"] = @NO; [overview applyOverview:view];
         Check([overview.nextReminderTitle.stringValue isEqual:@"お知らせはお休み中です"] && [overview.toggleButton.title isEqual:@"通知を再開"], @"Stopped notifications do not advertise a scheduled reminder");
+        view[@"meetingsEnabled"] = @YES;
+        view[@"nextMeeting"] = @{@"kind": @"meeting", @"subject": @"開発定例", @"dueAt": @"2026-10-09T00:25:00.000Z", @"plannedAt": @"2026-10-09T00:30:00.000Z"};
+        [overview applyOverview:view];
+        Check([overview.nextReminderTitle.stringValue isEqual:@"次はMTGのお知らせ"] && [overview.nextReminderDetail.stringValue containsString:@"開発定例"], @"Meeting preview works independently of attendance");
         puts("PASS: overview distinguishes configured, unconfigured, and stopped states");
         PomodoroProbe *pomodoro = [[PomodoroProbe alloc] init];
         pomodoro.pomodoroModeLabel = [NSTextField labelWithString:@""]; pomodoro.pomodoroTimerLabel = [NSTextField labelWithString:@""];
@@ -254,6 +353,17 @@ int main(void) {
         Check(manager.pomodoroStopButton.hidden, @"An idle Pomodoro does not display an end action");
         [gear performClick:nil]; NSWindow *settings = manager.settingsWindow;
         Check(settings.visible, @"The gear opens settings");
+        NSButton *meetingButton = ButtonForAction(settings.contentView, @selector(toggleMeetings:));
+        Check([meetingButton.title isEqual:@"通知を開始"], @"Settings provides a separate opt-in for meetings");
+        [meetingButton performClick:nil];
+        NSWindow *connectionSheet = settings.attachedSheet;
+        Check(connectionSheet != nil, @"Starting meetings opens the Outlook connection sheet");
+        [settings endSheet:connectionSheet returnCode:NSAlertFirstButtonReturn];
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.1]];
+        Check([manager.submittedOutlook[@"url"] isEqual:@""] && [manager.submittedOutlook[@"email"] isEqual:@""], @"ICS connection hands both input fields to authorization");
+        [manager applyOverview:@{@"configured": @NO, @"enabled": @NO, @"meetingsEnabled": @YES}];
+        Check([meetingButton.title isEqual:@"通知を停止"] && [manager.nextReminderTitle.stringValue containsString:@"通知予定はありません"], @"Meetings switch and empty state work without a weekly schedule");
+        [manager refreshStatus];
         for (NSString *action in @[@"configureSchedule:", @"configurePomodoro:", @"testReminder:", @"toggle:"]) Check(ButtonForAction(settings.contentView, NSSelectorFromString(action)) != nil, @"Settings keeps every relocated action accessible");
         Check([manager.toggleButton.title isEqual:@"通知を停止"], @"Opening settings uses the current reminder state");
         [ButtonForAction(settings.contentView, @selector(configureSchedule:)) performClick:nil];

@@ -1,8 +1,8 @@
 {
   "name": "outlook-attendance-reminder",
-  "version": "2.10.2",
+  "version": "2.11.0",
   "private": true,
-  "description": "ときとも — 仕事の時間に、ちょうどいいひと区切り。打刻のお知らせとポモドーロのMacアプリ",
+  "description": "ときとも — 仕事の時間に、ちょうどいいひと区切り。打刻・MTGのお知らせとポモドーロのMacアプリ",
   "engines": {
     "node": ">=22"
   },
@@ -15,5 +15,14 @@
     "build:native": "bash scripts/build-native.command",
     "test": "node --test source/*.test.cjs scripts/*.test.cjs",
     "test:native": "bash scripts/test-native.command"
+  },
+  "dependencies": {
+    "node-ical": "0.27.1"
+  },
+  "overrides": {
+    "rrule-temporal": "2.0.2",
+    "temporal-polyfill": "1.0.2",
+    "temporal-spec": "1.0.1",
+    "temporal-utils": "1.0.1"
   }
 }

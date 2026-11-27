@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #import "reminder-artwork.h"
+#import "meeting-reminders.h"
 @interface ReminderCard : NSView
 @property BOOL canvas;
 @property BOOL accent;
@@ -61,12 +62,30 @@
 - (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self setNeedsDisplay:YES]; }
 @end
 
-@interface ReminderController : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
+static NSString *TemporarySettingsFile(NSDictionary *settings) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:settings options:0 error:nil];
+    NSString *temporary = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"tokitomo-settings-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    int descriptor = open(temporary.fileSystemRepresentation, O_WRONLY|O_CREAT|O_EXCL, 0600);
+    if (descriptor < 0) return nil;
+    const uint8_t *bytes = data.bytes; NSUInteger written = 0;
+    while (written < data.length) { ssize_t count = write(descriptor, bytes + written, data.length - written); if (count <= 0) break; written += (NSUInteger)count; }
+    close(descriptor);
+    if (written != data.length) { unlink(temporary.fileSystemRepresentation); return nil; }
+    return temporary;
+}
+
+@interface ReminderController : NSObject <NSApplicationDelegate, UNUserNotificationCenterDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
 @property NSWindow *window;
 @property NSWindow *settingsWindow;
 @property NSTextField *pomodoroSettingsSummary;
 @property NSTextField *statusLabel;
 @property NSTextField *statusBadge;
+@property NSTextField *meetingStatus;
+@property NSString *outlookEmail;
+@property NSStackView *settingsLayout;
+@property NSButton *meetingButton;
+@property BOOL meetingsEnabled;
+@property BOOL requestingMeetingAccess;
 @property NSTextField *nextReminderTitle;
 @property NSTextField *nextReminderDate;
 @property NSTextField *nextReminderDetail;
@@ -137,6 +156,7 @@
     self.commandBusy = busy;
     if (busy) self.overviewRevision++;
     for (NSButton *button in self.buttons) button.enabled = !busy;
+    self.meetingButton.enabled = !busy && !self.requestingMeetingAccess;
     self.pomodoroPrimaryButton.enabled = !busy && !self.pomodoroAwaitingConfirmation;
     self.pomodoroStopButton.enabled = !busy && self.pomodoroRunning;
 }
@@ -196,19 +216,65 @@
     self.statusBadge.stringValue = configured ? @"● 週間予定を設定済み" : @"○ 予定はまだ未設定です";
     self.statusLabel.stringValue = configured ? @"出勤は予定の5分前、退勤は予定時刻に通知します。" : @"曜日と出勤・退勤時刻を設定してください。";
     NSDictionary *next = [view[@"nextReminder"] isKindOfClass:NSDictionary.class] ? view[@"nextReminder"] : nil;
+    self.outlookEmail = view[@"outlookEmail"] ?: @"";
+    self.meetingsEnabled = [view[@"meetingsEnabled"] boolValue];
+    self.meetingButton.title = self.meetingsEnabled ? @"通知を停止" : @"通知を開始";
+    self.meetingStatus.stringValue = view[@"meetingStatus"] ?: @"Outlookの予定に自分以外の参加者がいれば、開始5分前に通知します。";
+    NSDictionary *meeting = view[@"nextMeeting"];
+    if (meeting && (!next || [meeting[@"dueAt"] compare:next[@"dueAt"]] == NSOrderedAscending)) next = meeting;
     self.nextReminderDate.hidden = !next; self.nextReminderDetail.hidden = !next;
     if (next) {
-        BOOL arrival = [next[@"kind"] isEqualToString:@"start"];
-        self.nextReminderTitle.stringValue = arrival ? @"次は出勤のお知らせ" : @"次は退勤のお知らせ";
+        NSString *start = [self overviewDate:next[@"plannedAt"] format:@"H:mm"];
         self.nextReminderDate.stringValue = [self overviewDate:next[@"dueAt"] format:@"M月d日（EEE）H:mm"];
-        self.nextReminderDetail.stringValue = [NSString stringWithFormat:@"%@予定 %@%@", arrival ? @"出勤" : @"退勤", [self overviewDate:next[@"plannedAt"] format:@"H:mm"], arrival ? @" の5分前" : @" になったら"];
+        if ([next[@"kind"] isEqualToString:@"meeting"]) {
+            self.nextReminderTitle.stringValue = @"次はMTGのお知らせ";
+            self.nextReminderDetail.stringValue = [NSString stringWithFormat:@"%@開始　%@", start, next[@"subject"]];
+        } else {
+            BOOL arrival = [next[@"kind"] isEqualToString:@"start"];
+            self.nextReminderTitle.stringValue = arrival ? @"次は出勤のお知らせ" : @"次は退勤のお知らせ";
+            self.nextReminderDetail.stringValue = [NSString stringWithFormat:@"%@予定 %@%@", arrival ? @"出勤" : @"退勤", start, arrival ? @" の5分前" : @" になったら"];
+        }
+    } else if (self.meetingsEnabled) {
+        self.nextReminderTitle.stringValue = view[@"meetingIssue"] ?: @"向こう8日間に通知予定はありません";
     } else {
         self.nextReminderTitle.stringValue = !configured ? @"次のお知らせは、設定後に表示します" : !enabled ? @"お知らせはお休み中です" : @"向こう8日間に出勤・退勤の予定はありません";
-        if (configured && !enabled) self.statusLabel.stringValue = @"通知は停止中です。「通知を再開」から再開できます。";
         self.nextReminderDetail.hidden = configured && enabled;
         self.nextReminderDetail.stringValue = !configured ? @"右上の設定から、曜日・出退勤時刻を設定してください。" : !enabled ? @"右上の設定で「通知を再開」できます。" : @"";
     }
+    if (self.settingsLayout) {
+        [self.settingsWindow.contentView layoutSubtreeIfNeeded];
+        [self.settingsWindow setContentSize:NSMakeSize(560, ceil(self.settingsLayout.fittingSize.height + 48))];
+    }
+    if (configured && !enabled) self.statusLabel.stringValue = @"打刻通知は停止中です。「通知を再開」から再開できます。";
     [self updateManagerLayout];
+}
+- (void)loadMeetingOverview:(NSDictionary *)view completion:(void (^)(NSDictionary *))completion {
+    if (![view[@"meetingsEnabled"] boolValue]) { completion(view); return; }
+    [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        NSMutableDictionary *result = [view mutableCopy];
+        NSString *issue = nil;
+        BOOL useLink = [view[@"outlookEmail"] length] > 0;
+        if (!useLink && !MeetingCalendarAllowed()) issue = @"システム設定でカレンダーへのアクセスを許可してください。";
+        else if (settings.authorizationStatus != UNAuthorizationStatusAuthorized && settings.authorizationStatus != UNAuthorizationStatusProvisional)
+            issue = @"システム設定で「ときとも」の通知を許可してください。";
+        if (issue) {
+            result[@"meetingIssue"] = @"MTGの通知には許可が必要です";
+            result[@"meetingStatus"] = issue;
+        } else {
+            NSDictionary *history = [NSUserDefaults.standardUserDefaults dictionaryForKey:MeetingHistory] ?: @{};
+            NSArray *targets = useLink ? OutlookLinkMeetings(8 * 86400, history, &issue) : UpcomingMeetings([EKEventStore new], NSDate.date, 8 * 86400, history);
+            NSDictionary *meeting = targets.firstObject;
+            if (meeting) {
+                NSISO8601DateFormatter *iso = [NSISO8601DateFormatter new];
+                iso.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+                result[@"nextMeeting"] = @{@"kind": @"meeting", @"subject": meeting[@"subject"],
+                    @"plannedAt": [iso stringFromDate:meeting[@"start"]], @"dueAt": [iso stringFromDate:meeting[@"due"]]};
+            }
+            result[@"meetingStatus"] = issue ?: (useLink ? @"OutlookのICS予定表を確認しています。通知は開始5分前です。" : @"Macに同期したExchange予定表を使います。通知は開始5分前です。");
+            if (issue) result[@"meetingIssue"] = @"Outlookの接続設定を確認してください";
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(result); });
+    }];
 }
 - (void)refreshOverview:(BOOL)force {
     if (self.commandBusy || self.overviewRefreshing) { if (force) self.overviewPendingRefresh = YES; return; }
@@ -216,18 +282,20 @@
     NSUInteger revision = self.overviewRevision;
     if (force) self.statusLabel.stringValue = @"予定を確認しています…";
     [self runCommand:force ? @"overview-refresh" : @"overview" input:nil blocking:NO completion:^(BOOL ok, NSString *text) {
-        self.overviewRefreshing = NO;
-        if (revision == self.overviewRevision) {
-            NSDictionary *view = ok ? [NSJSONSerialization JSONObjectWithData:[text dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
-            if ([view isKindOfClass:NSDictionary.class]) [self applyOverview:view];
-            else {
-                self.statusBadge.stringValue = @"△ 予定を確認できませんでした";
-                self.statusLabel.stringValue = @"しばらくしてから、もう一度お試しください。";
-                self.nextReminderTitle.stringValue = @"次のお知らせを確認できませんでした";
-                self.nextReminderDate.hidden = YES; self.nextReminderDetail.hidden = YES; [self updateManagerLayout];
+        NSDictionary *parsed = ok ? [NSJSONSerialization JSONObjectWithData:[text dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
+        [self loadMeetingOverview:[parsed isKindOfClass:NSDictionary.class] ? parsed : nil completion:^(NSDictionary *view) {
+            self.overviewRefreshing = NO;
+            if (revision == self.overviewRevision) {
+                if (view) [self applyOverview:view];
+                else {
+                    self.statusBadge.stringValue = @"△ 予定を確認できませんでした";
+                    self.statusLabel.stringValue = @"しばらくしてから、もう一度お試しください。";
+                    self.nextReminderTitle.stringValue = @"次のお知らせを確認できませんでした";
+                    self.nextReminderDate.hidden = YES; self.nextReminderDetail.hidden = YES; [self updateManagerLayout];
+                }
             }
-        }
-        if (self.overviewPendingRefresh && !self.commandBusy) { self.overviewPendingRefresh = NO; [self refreshOverview:YES]; }
+            if (self.overviewPendingRefresh && !self.commandBusy) { self.overviewPendingRefresh = NO; [self refreshOverview:YES]; }
+        }];
     }];
 }
 - (void)refreshStatus { [self refreshOverview:YES]; }
@@ -421,12 +489,78 @@
     NSWindow *parent = self.settingsWindow.visible ? self.settingsWindow : self.window;
     if (parent.visible) [alert beginSheetModalForWindow:parent completionHandler:completion]; else completion([alert runModal]);
 }
+- (void)toggleMeetings:(id)sender {
+    if (self.commandBusy || self.requestingMeetingAccess) return;
+    if (self.meetingsEnabled) {
+        [self runCommand:@"stop-meetings" input:nil completion:^(BOOL ok, NSString *message) {
+            if (!ok) [self showMessage:message];
+            [self refreshStatus];
+        }];
+        return;
+    }
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Outlookの予定表を接続"; alert.icon = [self clockImage];
+    alert.informativeText = @"Outlookの「予定表の公開」で取得したICSリンクと、自分のメールアドレスを入力してください。";
+    NSSecureTextField *url = [NSSecureTextField new];
+    url.placeholderString = self.outlookEmail.length ? @"登録済み（変更するときだけ入力）" : @"https://…/calendar.ics";
+    url.accessibilityLabel = @"OutlookのICSリンク";
+    NSTextField *email = [NSTextField new];
+    email.stringValue = self.outlookEmail ?: @""; email.placeholderString = @"name@example.com";
+    email.accessibilityLabel = @"自分のメールアドレス";
+    NSStackView *fields = [self verticalStack:6];
+    [fields addArrangedSubview:[self label:@"ICSリンク" size:13 strong:YES muted:NO]]; [fields addArrangedSubview:url];
+    [fields addArrangedSubview:[self label:@"自分のメールアドレス" size:13 strong:YES muted:NO]]; [fields addArrangedSubview:email];
+    for (NSView *field in @[url, email]) [field.widthAnchor constraintEqualToConstant:360].active = YES;
+    fields.frame = NSMakeRect(0, 0, 360, fields.fittingSize.height);
+    alert.accessoryView = fields;
+    [alert addButtonWithTitle:@"ICSで接続"]; [alert addButtonWithTitle:@"キャンセル"]; [alert addButtonWithTitle:@"同期済みのExchangeを使う"];
+    alert.window.initialFirstResponder = url;
+    [alert beginSheetModalForWindow:self.settingsWindow completionHandler:^(NSModalResponse response) {
+        if (response == NSAlertFirstButtonReturn) [self authorizeMeetings:@{@"url": url.stringValue, @"email": email.stringValue}];
+        else if (response == NSAlertThirdButtonReturn) [self authorizeMeetings:nil];
+    }];
+}
+- (void)authorizeMeetings:(NSDictionary *)link {
+    self.requestingMeetingAccess = YES;
+    self.meetingButton.enabled = NO;
+    void (^finish)(NSString *) = ^(NSString *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.requestingMeetingAccess = NO;
+            self.meetingButton.enabled = !self.commandBusy;
+            if (error) { [self showMessage:error]; return; }
+            NSString *input = link ? TemporarySettingsFile(link) : nil;
+            if (link && !input) { [self showMessage:@"Outlookの接続設定を保存できませんでした。"]; return; }
+            [self runCommand:link ? @"connect-outlook" : @"start-meetings" input:input completion:^(BOOL ok, NSString *message) {
+                if (input) unlink(input.fileSystemRepresentation);
+                if (message.length) [self showMessage:message];
+                [self refreshStatus];
+            }];
+        });
+    };
+    void (^requestNotifications)(void) = ^{
+        [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound completionHandler:^(BOOL allowed, NSError *error) {
+            finish(allowed ? nil : @"システム設定の「通知」で「ときとも」の通知を許可してください。");
+        }];
+    };
+    if (link) { requestNotifications(); return; }
+    EKEventStore *store = [EKEventStore new];
+    RequestMeetingCalendar(store, ^(BOOL granted, NSError *error) {
+        if (!granted) { finish(@"システム設定で「ときとも」にカレンダーへのアクセスを許可してください。"); return; }
+        for (EKCalendar *calendar in [store calendarsForEntityType:EKEntityTypeEvent]) {
+            if (calendar.type == EKCalendarTypeExchange) { requestNotifications(); return; }
+        }
+        finish(@"Macの「インターネットアカウント」でExchangeのカレンダーを有効にしてください。");
+    });
+}
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completion {
+    completion(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
+}
 - (void)openSettings:(id)sender {
     if (!self.settingsWindow) {
         self.settingsWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,560,360) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
         self.settingsWindow.title = @"設定"; self.settingsWindow.releasedWhenClosed = NO;
         ReminderCard *background = [[ReminderCard alloc] init]; background.canvas = YES; self.settingsWindow.contentView = background;
-        NSStackView *stack = [self verticalStack:16]; [background addSubview:stack];
+        NSStackView *stack = [self verticalStack:16]; self.settingsLayout = stack; [background addSubview:stack];
         [NSLayoutConstraint activateConstraints:@[
             [stack.leadingAnchor constraintEqualToAnchor:background.leadingAnchor constant:24],
             [stack.trailingAnchor constraintEqualToAnchor:background.trailingAnchor constant:-24],
@@ -442,6 +576,15 @@
         [attendance addArrangedSubview:actions];
         NSView *attendanceCard = [self card:attendance]; [stack addArrangedSubview:attendanceCard]; [attendanceCard.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
         [self.statusLabel.widthAnchor constraintEqualToAnchor:attendance.widthAnchor].active = YES;
+        NSStackView *meetings = [self verticalStack:12];
+        [meetings addArrangedSubview:[self label:@"MTGのお知らせ" size:18 strong:YES muted:NO]];
+        self.meetingStatus = [self label:@"Outlookの予定に自分以外の参加者がいれば、開始5分前に通知します。" size:14 strong:NO muted:YES];
+        [meetings addArrangedSubview:self.meetingStatus];
+        [self.meetingStatus.widthAnchor constraintEqualToAnchor:meetings.widthAnchor].active = YES;
+        self.meetingButton = [self button:self.meetingsEnabled ? @"通知を停止" : @"通知を開始" selector:@selector(toggleMeetings:)];
+        self.meetingButton.toolTip = @"Outlookの予定表を使用します。Room・会議室は参加者に含めません";
+        [meetings addArrangedSubview:self.meetingButton];
+        NSView *meetingCard = [self card:meetings]; [stack addArrangedSubview:meetingCard]; [meetingCard.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
         NSStackView *pomodoro = [self verticalStack:12];
         [pomodoro addArrangedSubview:[self label:@"ポモドーロ" size:18 strong:YES muted:NO]];
         self.pomodoroSettingsSummary = [self label:self.pomodoroDetailLabel.stringValue size:14 strong:NO muted:YES]; [pomodoro addArrangedSubview:self.pomodoroSettingsSummary];
@@ -638,14 +781,8 @@
         @"start": [formatter stringFromDate:self.startPickers[index].dateValue], @"end": [formatter stringFromDate:self.endPickers[index].dateValue]
     }];
     NSDictionary *schedule = @{@"mode": @"weekly", @"weekdays": days};
-    NSData *data = [NSJSONSerialization dataWithJSONObject:schedule options:0 error:nil];
-    NSString *temporary = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"attendance-schedule-" stringByAppendingString:NSUUID.UUID.UUIDString]];
-    int descriptor = open(temporary.fileSystemRepresentation, O_WRONLY|O_CREAT|O_EXCL, 0600);
-    if (descriptor < 0) { [self showMessage:@"予定を保存する準備ができませんでした。"]; return; }
-    const uint8_t *bytes = data.bytes; NSUInteger written = 0;
-    while (written < data.length) { ssize_t count = write(descriptor, bytes + written, data.length - written); if (count <= 0) break; written += (NSUInteger)count; }
-    close(descriptor);
-    if (written != data.length) { unlink(temporary.fileSystemRepresentation); [self showMessage:@"予定を保存できませんでした。"]; return; }
+    NSString *temporary = TemporarySettingsFile(schedule);
+    if (!temporary) { [self showMessage:@"予定を保存できませんでした。"]; return; }
     self.scheduleBusy = YES; [self updateScheduleControls:nil];
     [self runCommand:@"configure-schedule" input:temporary completion:^(BOOL ok, NSString *message) {
         unlink(temporary.fileSystemRepresentation); self.scheduleBusy = NO; [self updateScheduleControls:nil];
@@ -983,7 +1120,7 @@
     self.recorderStatus.stringValue = @"画面の読み込みが停止しました。「再読み込み」で開き直してください。";
 }
 - (void)help:(id)sender {
-    [self showMessage:@"右上の歯車から設定を開き、「通知の予定を設定」で月〜金の出勤・退勤時刻を入力してください。出勤は5分前、退勤は予定時刻に通知します。通知の停止・再開と表示テストも設定から行えます。\n\nポモドーロは「開始」で集中と休憩を繰り返します。各モードは、お知らせの「続ける」を押してからタイマーが始まります。「一時停止」「再開」で中断・再開し、「終了」で止められます。時間の変更は設定の「ポモドーロ」から行います。\n\n「KING OF TIMEで打刻」や通知の「打刻画面を開く」から、公式の打刻画面を表示します。まだ仕事中なら通知の再通知を選べます。"];
+    [self showMessage:@"右上の歯車から設定を開き、「通知の予定を設定」で月〜金の出勤・退勤時刻を入力してください。出勤は5分前、退勤は予定時刻に通知します。通知の停止・再開と表示テストも設定から行えます。\n\n設定の「MTGのお知らせ」で「通知を開始」を押し、OutlookのICSリンクと自分のメールアドレスを登録します。Macに同期したExchange予定表も選べます。自分以外の参加者がいる予定を開始5分前に通知します。Room・会議室は参加者に含めません。\n\nポモドーロは「開始」で集中と休憩を繰り返します。各モードは、お知らせの「続ける」を押してからタイマーが始まります。「一時停止」「再開」で中断・再開し、「終了」で止められます。時間の変更は設定の「ポモドーロ」から行います。\n\n「KING OF TIMEで打刻」や通知の「打刻画面を開く」から、公式の打刻画面を表示します。まだ仕事中なら通知の再通知を選べます。"];
 }
 - (NSString *)reminderMessage {
     NSString *message = @"表示テストです。再通知は予約しません。\n「打刻画面を開く」で実際のKING OF TIMEを表示します。";
@@ -1173,6 +1310,7 @@
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [self performSelector:@selector(forwardNotification) withObject:nil afterDelay:0];
     } else {
+        UNUserNotificationCenter.currentNotificationCenter.delegate = self;
         self.launching = [NSProcessInfo.processInfo.arguments containsObject:@"--reminder"] || self.pendingKinds.count > 0;
         [self showManager];
         for (NSString *kind in self.pendingKinds) [self presentReminderKind:kind test:NO];
@@ -1191,6 +1329,7 @@
 static ReminderController *reminderController;
 int main(void) {
     @autoreleasepool {
+        if ([NSProcessInfo.processInfo.arguments containsObject:@"--check-meetings"]) return CheckMeetingReminders();
         NSApplication *application = [NSApplication sharedApplication];
         [application setActivationPolicy:NSApplicationActivationPolicyRegular];
         NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"ときとも";

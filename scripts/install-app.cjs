@@ -64,6 +64,7 @@ function makeBundle(app, identifier, name, version, launcher) {
 <key>CFBundleVersion</key><string>${xml(version)}</string>
 <key>CFBundleShortVersionString</key><string>${xml(version)}</string>
 ${identifier === bundleIdentifier ? '<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>com.outlook-attendance-reminder.notification</string><key>CFBundleURLSchemes</key><array><string>outlook-attendance-reminder</string></array></dict></array>' : ''}
+${identifier === bundleIdentifier ? '<key>NSCalendarsFullAccessUsageDescription</key><string>参加者のいるMTGを見つけて開始前に通知します。</string><key>NSCalendarsUsageDescription</key><string>参加者のいるMTGを見つけて開始前に通知します。</string>' : ''}
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSLocationUsageDescription</key><string>KING OF TIMEの公式打刻画面で、勤務先が位置情報を必要とする場合に使用します。</string>
@@ -79,11 +80,15 @@ function buildApp(app, runtime, arch) {
   const resources = path.join(app, 'Contents/Resources');
   const scripts = path.join(resources, 'app');
   fs.mkdirSync(scripts);
-  for (const file of ['calendar-core.cjs', 'calendar-reminder.cjs', 'weekly-schedule.cjs', 'app-manager.cjs', 'test-dialog.applescript', 'THIRD_PARTY_NOTICES.md']) fs.copyFileSync(path.join(project, 'source', file), path.join(scripts, file));
+  for (const file of ['outlook-meetings.cjs', 'calendar-core.cjs', 'calendar-reminder.cjs', 'weekly-schedule.cjs', 'app-manager.cjs', 'test-dialog.applescript', 'THIRD_PARTY_NOTICES.md']) fs.copyFileSync(path.join(project, 'source', file), path.join(scripts, file));
   fs.copyFileSync(path.join(project, 'package.json'), path.join(scripts, 'package.json'));
+  fs.cpSync(path.join(project, 'node_modules'), path.join(scripts, 'node_modules'), { recursive: true });
   fs.copyFileSync(path.join(project, 'source/launch-manager.sh'), path.join(resources, 'launch-manager.sh'));
   fs.chmodSync(path.join(resources, 'launch-manager.sh'), 0o755);
   fs.copyFileSync(path.join(project, 'README.md'), path.join(resources, 'README.md'));
+  const docsImages = path.join(resources, 'docs/images');
+  fs.mkdirSync(docsImages, { recursive: true });
+  for (const image of ['outlook-connection.png', 'upcoming-meeting.png']) fs.copyFileSync(path.join(project, 'docs/images', image), path.join(docsImages, image));
   const runtimeDir = path.join(resources, 'runtime', arch);
   fs.mkdirSync(runtimeDir, { recursive: true });
   fs.copyFileSync(path.join(runtime, 'bin/node'), path.join(runtimeDir, 'node'));

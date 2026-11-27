@@ -20,7 +20,7 @@ function fixture(t, options = {}) {
     const name = args[1]?.split('/').at(-1);
     if (args[0] === 'print') return { status: loaded.has(name) ? 0 : 1 };
     if (args[0] === 'bootout') loaded.delete(name);
-    if (args[0] === 'bootstrap') { if (failNextBootstrap) { failNextBootstrap = false; return { status: 1 }; } loaded.add(label); }
+    if (args[0] === 'bootstrap') { if (failNextBootstrap) { failNextBootstrap = false; return { status: 1 }; } loaded.add(path.basename(args[2], '.plist')); }
     return { status: 0 };
   };
   const manager = createManager({ home, root, bundle, arch: 'arm64', uid: 901, call, ...options });
@@ -32,7 +32,7 @@ const weekly = () => structuredClone(defaultSchedule());
 
 test('a fresh install stays unconfigured and never requests a calendar connection', t => {
   const f = fixture(t, { now: () => now });
-  assert.deepEqual(f.manager.overview(), { configured: false, enabled: false, source: 'weekly', nextReminder: null });
+  assert.deepEqual(f.manager.overview(), { outlookEmail: '', configured: false, enabled: false, meetingsEnabled: false, source: 'weekly', nextReminder: null });
   assert.equal(f.loaded.size, 0);
   assert.equal(f.calls.some(call => call.command === '/usr/bin/curl'), false);
 });
@@ -130,4 +130,59 @@ test('a failed automatic start restores the previous weekly schedule', t => {
 test('the launch agent uses the bundled runtime for the current architecture', () => {
   const agent = makeAgent('/Applications/打刻リマインダー.app', '/Users/example/Library/Application Support/OutlookAttendanceReminder', 'arm64', 501);
   assert.match(agent, /Resources\/runtime\/arm64\/node/); assert.match(agent, /calendar-reminder\.cjs/); assert.doesNotMatch(agent, /node-ical|icsUrl/);
+});
+
+test('MTG通知は週間予定の有無や打刻通知の停止・再開に依存しない', t => {
+  const f = fixture(t);
+  f.manager.startMeetings();
+  assert.equal(f.manager.overview().configured, false);
+  assert.equal(f.manager.overview().meetingsEnabled, true);
+  const name = 'com.outlook-attendance-reminder.meetings';
+  const plist = fs.readFileSync(path.join(f.home, 'Library/LaunchAgents', name + '.plist'), 'utf8');
+  assert.ok(plist.includes(path.join(f.bundle, 'Contents/MacOS/launcher')));
+  assert.match(plist, /--check-meetings/);
+  f.manager.configureSchedule(f.input(weekly()));
+  f.manager.stop();
+  assert.ok(f.loaded.has(name));
+  f.loaded.clear();
+  f.manager.ensure();
+  assert.deepEqual([...f.loaded], [name]);
+  f.manager.start();
+  f.manager.stopMeetings();
+  f.manager.ensure();
+  assert.deepEqual([...f.loaded], [label]);
+  assert.equal(f.manager.overview().meetingsEnabled, false);
+});
+
+test('MTG通知の開始失敗時は次回の起動で意図せず有効にならない', t => {
+  const f = fixture(t);
+  f.failBootstrap();
+  assert.throws(() => f.manager.startMeetings(), UiError);
+  f.manager.ensure();
+  assert.equal(f.manager.overview().meetingsEnabled, false);
+  assert.equal(f.loaded.size, 0);
+});
+
+test('Outlook接続は検証後に保存し、URLを概要や起動引数に含めない', async t => {
+  let online = true;
+  const fetch = () => new Response(online ? 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n' : '<html/>');
+  const f = fixture(t, { fetch });
+  const config = { url: 'https://outlook.office.com/owa/calendar/private-token/calendar.ics', email: 'me@example.com' };
+  const input = f.input(config);
+  await f.manager.connectOutlook(input);
+  const file = path.join(f.root, 'outlook-meetings.json');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(fs.existsSync(input), false);
+  const plist = fs.readFileSync(path.join(f.home, 'Library/LaunchAgents/com.outlook-attendance-reminder.meetings.plist'), 'utf8');
+  assert.match(plist, /--outlook-ics/);
+  assert.ok(!plist.includes('private-token'));
+  assert.ok(!JSON.stringify(f.manager.overview()).includes('private-token'));
+  assert.deepEqual((await f.manager.outlookTargets(300)).meetings, []);
+  online = false;
+  await assert.rejects(f.manager.connectOutlook(f.input({ ...config, email: 'new@example.com' })), /ICS予定表/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), config);
+  f.manager.stopMeetings();
+  assert.equal(f.manager.overview().meetingsEnabled, false);
+  f.manager.activateMeetingSource(null);
+  assert.equal(fs.existsSync(file), false);
 });

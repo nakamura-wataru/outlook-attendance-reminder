@@ -5,6 +5,7 @@ const { spawnSync } = require('node:child_process');
 const { readSchedule, validateSchedule, weeklyTargets } = require('./weekly-schedule.cjs');
 const { nextReminder } = require('./calendar-core.cjs');
 const label = 'com.outlook-attendance-reminder.calendar';
+const meetingLabel = 'com.outlook-attendance-reminder.meetings';
 class UiError extends Error {}
 const xml = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 const processDirectory = value => `(${[...new Set(['NFC', 'NFD'].map(form => value.normalize(form)))].map(entry => entry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`;
@@ -34,7 +35,9 @@ function createManager(options = {}) {
   const arch = options.arch || process.arch;
   const domain = `gui/${options.uid ?? process.getuid()}`;
   const agents = path.join(home, 'Library/LaunchAgents'), agentPath = path.join(agents, `${label}.plist`);
+  const meetingAgentPath = path.join(agents, `${meetingLabel}.plist`);
   const prefsPath = path.join(root, 'preferences.json'), schedulePath = path.join(root, 'schedule.json'), statePath = path.join(root, 'calendar-state.json');
+  const outlookPath = path.join(root, 'outlook-meetings.json');
   const legacyRoot = path.join(home, 'Library/Application Support/AttendanceReminder');
   const legacyConfig = path.join(home, '.outlook-calendar-sync/config.json');
   const call = options.call || ((command, args) => spawnSync(command, args, { encoding: 'utf8', timeout: 20000 }));
@@ -54,7 +57,7 @@ function createManager(options = {}) {
     if (!fs.existsSync(agents)) return;
     const programs = ['calendar-reminder.cjs', '出勤リマインダー.app', '退勤リマインダー.app'].map(file => path.join(legacyRoot, file));
     for (const entry of fs.readdirSync(agents)) {
-      if (!entry.endsWith('.plist') || !entry.includes('attendance-reminder') || entry === `${label}.plist`) continue;
+      if (!entry.endsWith('.plist') || !entry.includes('attendance-reminder') || entry === `${label}.plist` || entry === `${meetingLabel}.plist`) continue;
       const result = call('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(agents, entry)]);
       if (result.status !== 0) continue;
       let old; try { old = JSON.parse(result.stdout); } catch { continue; }
@@ -92,6 +95,71 @@ function createManager(options = {}) {
       for (const name of ['config.json', 'config.json.tmp', 'calendar-state.json', 'calendar-state.json.tmp', 'calendar-start.txt', 'calendar-end.txt', 'calendar.log', 'calendar-error.log']) fs.rmSync(path.join(legacyRoot, name), { force: true });
     }
   }
+  function registerAgent(file, name, plist) {
+    fs.mkdirSync(agents, { recursive: true, mode: 0o700 });
+    const service = `${domain}/${name}`;
+    const previous = fs.existsSync(file) ? fs.readFileSync(file) : null;
+    const wasLoaded = call('/bin/launchctl', ['print', service]).status === 0;
+    if (name === meetingLabel && wasLoaded && previous?.toString() === plist) return;
+    const temp = `${file}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temp, plist, { mode: 0o600 });
+      requiredCall('/usr/bin/plutil', ['-lint', temp]);
+      if (wasLoaded) requiredCall('/bin/launchctl', ['bootout', service]);
+      fs.renameSync(temp, file);
+      try {
+        requiredCall('/bin/launchctl', ['enable', service]);
+        requiredCall('/bin/launchctl', ['bootstrap', domain, file]);
+      } catch (error) {
+        if (previous) fs.writeFileSync(file, previous, { mode: 0o600 }); else fs.rmSync(file, { force: true });
+        if (wasLoaded && previous) call('/bin/launchctl', ['bootstrap', domain, file]);
+        throw error;
+      }
+    } finally { fs.rmSync(temp, { force: true }); }
+  }
+  function startMeetings() {
+    const launcher = path.join(bundle, 'Contents/MacOS/launcher');
+    const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>${meetingLabel}</string>
+<key>ProgramArguments</key><array><string>${xml(launcher)}</string><string>--check-meetings</string>${fs.existsSync(outlookPath) ? '<string>--outlook-ics</string>' : ''}</array>
+<key>AssociatedBundleIdentifiers</key><array><string>com.outlook-attendance-reminder.app</string></array>
+<key>StartCalendarInterval</key><dict/>
+<key>RunAtLoad</key><true/>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict></plist>`;
+    registerAgent(meetingAgentPath, meetingLabel, plist);
+  }
+  function activateMeetingSource(config) {
+    const previous = json(outlookPath, null);
+    if (config) atomic(outlookPath, config); else fs.rmSync(outlookPath, { force: true });
+    try { startMeetings(); } catch (error) {
+      if (previous) atomic(outlookPath, previous); else fs.rmSync(outlookPath, { force: true });
+      throw error;
+    }
+  }
+  async function connectOutlook(file) {
+    let input;
+    try { input = JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch { throw new UiError('Outlookの接続設定を読み取れませんでした。'); }
+    finally { if (file) fs.rmSync(file, { force: true }); }
+    const { connection, readOutlook } = require('./outlook-meetings.cjs');
+    const config = connection({ url: input.url || json(outlookPath, {}).url, email: input.email });
+    const now = new Date();
+    const { issue } = await readOutlook(config, now, new Date(now.getTime() + 8 * 86400000), options.fetch);
+    activateMeetingSource(config);
+    return issue;
+  }
+  async function outlookTargets(seconds) {
+    if (![300, 8 * 86400].includes(seconds)) throw new UiError('予定の取得期間が正しくありません。');
+    const now = new Date();
+    return require('./outlook-meetings.cjs').readOutlook(json(outlookPath, {}), now, new Date(now.getTime() + seconds * 1000), options.fetch);
+  }
+  function stopMeetings() {
+    const service = `${domain}/${meetingLabel}`;
+    if (call('/bin/launchctl', ['print', service]).status === 0) requiredCall('/bin/launchctl', ['bootout', service]);
+    fs.rmSync(meetingAgentPath, { force: true });
+  }
   function start() {
     cleanupOutlook();
     if (!configured()) throw new UiError('先に月〜金の出勤・退勤時刻を設定してください。');
@@ -100,17 +168,7 @@ function createManager(options = {}) {
     for (const filename of ['calendar.log', 'calendar-error.log']) {
       const file = path.join(root, filename); fs.closeSync(fs.openSync(file, 'a', 0o600)); fs.chmodSync(file, 0o600);
     }
-    const previous = fs.existsSync(agentPath) ? fs.readFileSync(agentPath) : null, wasLoaded = loaded();
-    fs.writeFileSync(`${agentPath}.tmp`, makeAgent(bundle, root, arch, options.uid ?? process.getuid()), { mode: 0o600 });
-    requiredCall('/usr/bin/plutil', ['-lint', `${agentPath}.tmp`]);
-    if (wasLoaded) requiredCall('/bin/launchctl', ['bootout', `${domain}/${label}`]);
-    fs.renameSync(`${agentPath}.tmp`, agentPath);
-    try { requiredCall('/bin/launchctl', ['enable', `${domain}/${label}`]); requiredCall('/bin/launchctl', ['bootstrap', domain, agentPath]); }
-    catch (error) {
-      if (previous) fs.writeFileSync(agentPath, previous, { mode: 0o600 }); else fs.rmSync(agentPath, { force: true });
-      if (wasLoaded && previous) call('/bin/launchctl', ['bootstrap', domain, agentPath]);
-      throw error;
-    }
+    registerAgent(agentPath, label, makeAgent(bundle, root, arch, options.uid ?? process.getuid()));
     atomic(prefsPath, { enabled: true }); retireLegacy();
     return '通知を開始しました。アプリを閉じても通知は続きます。';
   }
@@ -138,6 +196,7 @@ function createManager(options = {}) {
     return '月〜金の週間予定で通知を開始しました。出勤は5分前、退勤は予定時刻にお知らせします。';
   }
   function ensure() {
+    if (fs.existsSync(meetingAgentPath)) startMeetings();
     cleanupOutlook();
     if (!configured() || json(prefsPath, {}).enabled === false) return;
     const wanted = makeAgent(bundle, root, arch, options.uid ?? process.getuid());
@@ -150,20 +209,29 @@ function createManager(options = {}) {
   function overview() {
     const now = options.now ? options.now() : new Date(), ready = configured(), active = enabled();
     const notified = json(statePath, {}).notified || {};
-    return { configured: ready, enabled: active, source: 'weekly', nextReminder: active ? nextReminder(weeklyTargets(readSchedule(root), now), notified, now) : null };
+    const outlookEmail = json(outlookPath, {}).email || '';
+    return { outlookEmail, configured: ready, enabled: active, meetingsEnabled: fs.existsSync(meetingAgentPath), source: 'weekly', nextReminder: active ? nextReminder(weeklyTargets(readSchedule(root), now), notified, now) : null };
   }
-  return { root, bundle, configured, enabled, start, stop, configureSchedule, schedule: () => readSchedule(root), cleanupOutlook, ensure, status, overview };
+  return { root, bundle, configured, enabled, start, stop, startMeetings, stopMeetings, activateMeetingSource, connectOutlook, outlookTargets, configureSchedule, schedule: () => readSchedule(root), cleanupOutlook, ensure, status, overview };
 }
 module.exports = { createManager, makeAgent, UiError };
 if (require.main === module) {
-  try {
+  (async () => {
     const manager = createManager(), command = process.argv[2];
     if (command === 'configured') console.log(manager.configured() ? 'yes' : 'no');
     else if (command === 'enabled') console.log(manager.enabled() ? 'yes' : 'no');
     else if (['status', 'start', 'stop', 'ensure'].includes(command)) { const result = manager[command](); if (result) console.log(result); }
+    else if (command === 'start-meetings') manager.activateMeetingSource(null);
+    else if (command === 'connect-outlook') { const issue = await manager.connectOutlook(process.argv[3]); if (issue) console.log(issue); }
+    else if (command === 'outlook-targets') console.log(JSON.stringify(await manager.outlookTargets(Number(process.argv[3]))));
+    else if (command === 'stop-meetings') manager.stopMeetings();
     else if (command === 'schedule') console.log(JSON.stringify(manager.schedule()));
     else if (command === 'overview' || command === 'overview-refresh') console.log(JSON.stringify(manager.overview()));
     else if (command === 'configure-schedule') console.log(manager.configureSchedule(process.argv[3]));
     else throw new UiError('この操作には対応していません。');
-  } catch (error) { console.error(error instanceof UiError ? error.message : '設定を変更できませんでした。もう一度お試しください。'); process.exitCode = 1; }
+  })().catch(error => {
+    const known = error instanceof UiError || error instanceof require('./outlook-meetings.cjs').OutlookError;
+    console.error(known ? error.message : '設定を変更できませんでした。もう一度お試しください。');
+    process.exitCode = 1;
+  });
 }
