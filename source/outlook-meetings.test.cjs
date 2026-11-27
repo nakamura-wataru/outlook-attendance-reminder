@@ -27,6 +27,44 @@ test('参加者を省略したICSでは件名や主催者だけでMTGと判定�
   assert.deepEqual(result.meetings, []);
   assert.match(result.issue, /参加者情報/);
 });
+const teams = 'https://teams.microsoft.com/meet/1234567890123?p=fixture';
+test('ICSの出席者欄がない予定だけTeams参加リンクで補う', async () => {
+  const link = 'DESCRIPTION:Microsoft Teams 会議\\n参加する: ' + teams;
+  const result = await fetchFeed([
+    event('fallback', [link]),
+    event('html', ['X-ALT-DESC;FMTTYPE=text/html:<a href="https://teams.microsoft.com/l/meetup-join/19%3ameeting_fixture%40thread.v2/0">参加</a>']),
+    event('metadata', ['X-MICROSOFT-SKYPETEAMSMEETINGURL:' + teams]),
+    event('location', ['LOCATION:https://teams.live.com/meet/1234567890123']),
+    event('other person', [host, person]),
+    event('self only', [host, self, link]),
+    event('room only', [host, 'ATTENDEE;CUTYPE=ROOM:mailto:resource@example.com', link]),
+    event('declined', ['ORGANIZER:mailto:other@example.com', 'ATTENDEE;PARTSTAT=DECLINED:mailto:me@example.com', link]),
+    event('cancelled', [link, 'STATUS:CANCELLED']),
+    event('all day', [link]).replace('DTSTART:20261127T010000Z', 'DTSTART;VALUE=DATE:20261127').replace('DTEND:20261127T013000Z', 'DTEND;VALUE=DATE:20261128'),
+    event('meeting options', ['URL:https://teams.microsoft.com/meetingOptions/?fixture']),
+    event('lookalike', ['DESCRIPTION:https://teams.microsoft.com.example.invalid/meet/123456']),
+    event('other site', ['DESCRIPTION:https://example.invalid/?next=' + teams]),
+    event('name only', ['DESCRIPTION:Microsoft Teams 会議']),
+    event('empty join link', ['URL:https://teams.microsoft.com/l/meetup-join/'])
+  ]);
+  assert.deepEqual(result.meetings.map(x => x.subject).sort(), ['fallback', 'html', 'location', 'metadata', 'other person']);
+  assert.equal(result.issue, '');
+  assert.ok(!JSON.stringify(result).includes('p=fixture'));
+});
+
+test('出席者欄がない定例では例外回の本文と出席者を優先する', async () => {
+  const series = event('weekly-link', ['RRULE:FREQ=WEEKLY;COUNT=3', 'DESCRIPTION:' + teams]).replaceAll('20261127', '20261113');
+  const read = lines => fetchFeed([series, event('weekly-link', ['RECURRENCE-ID:20261127T010000Z', ...lines])]);
+  assert.equal((await read(['LOCATION:会議室'])).meetings.length, 1);
+  assert.equal((await read(['DESCRIPTION:対面のみ'])).meetings.length, 0);
+  assert.equal((await read([host, self])).meetings.length, 0);
+  assert.equal((await read(['STATUS:CANCELLED'])).meetings.length, 0);
+});
+
+test('出席者欄がないICSでもTeamsリンクがあれば、通知対象のない時間帯は正常な空結果になる', async () => {
+  const later = event('later', ['DESCRIPTION:' + teams]).replaceAll('20261127', '20261128');
+  assert.deepEqual(await fetchFeed([later]), { meetings: [], issue: '' });
+});
 test('定例の開始変更を変更後の時刻で拾い、削除・古い時刻では通知しない', async () => {
   const series = event('weekly', [host, person, 'RRULE:FREQ=WEEKLY;COUNT=3', 'EXDATE:20261120T010000Z']).replaceAll('20261127', '20261113');
   const moved = event('weekly', ['RECURRENCE-ID:20261127T010000Z']).replace('DTSTART:20261127T010000Z','DTSTART:20261127T030000Z').replace('DTEND:20261127T013000Z', 'DTEND:20261127T033000Z');

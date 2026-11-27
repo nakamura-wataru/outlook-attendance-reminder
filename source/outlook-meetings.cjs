@@ -20,14 +20,32 @@ function connection(input) {
   return { url: url.href, email: emails.join(', ') };
 }
 
-function qualifies(event, own) {
-  const attendees = [].concat(event.attendee || []);
+// node-ical strips the X- prefix from Outlook's HTML and meeting URL fields.
+const linkFields = ['url', 'conference', 'MICROSOFT-SKYPETEAMSMEETINGURL', 'description', 'ALT-DESC', 'location'];
+const teamsJoinUrl = /^https:\/\/teams\.(?:microsoft|live)\.com(?::443)?\/(?:meet\/\d+|l\/meetup-join\/[a-z0-9%_:@.+-]+)(?=$|[/?#&)\].,;、。）」])/i;
+
+function hasTeamsJoinLink(instance, series = instance) {
+  return linkFields.some(field => {
+    const property = instance[field] ?? series[field];
+    if (!property) return false;
+    return [].concat(property).some(entry => {
+      const urls = value(entry).match(/https?:\/\/[^\s<>"']+/gi) || [];
+      return urls.some(url => teamsJoinUrl.test(url));
+    });
+  });
+}
+
+function qualifies(instance, series, own) {
+  const attendee = instance.attendee ?? series.attendee;
+  if (attendee == null) return hasTeamsJoinLink(instance, series);
+  const attendees = [].concat(attendee);
   if (!attendees.length) return false;
+  const organizer = instance.organizer ?? series.organizer;
   const mine = person => own.has(addressOf(person));
   const declined = person => String(person?.params?.PARTSTAT || '').toUpperCase() === 'DECLINED';
   if (attendees.some(person => mine(person) && declined(person))) return false;
-  if (!mine(event.organizer) && !attendees.some(mine)) return false;
-  return [...attendees, event.organizer].some(person => {
+  if (!mine(organizer) && !attendees.some(mine)) return false;
+  return [...attendees, organizer].some(person => {
     const address = addressOf(person), params = person?.params || {};
     return address && !mine(person) && !declined(person) &&
       !['RESOURCE', 'ROOM'].includes(String(params.CUTYPE).toUpperCase()) &&
@@ -42,20 +60,20 @@ async function parseMeetings(body, email, from, to) {
   const events = Object.values(data).filter(event => event?.type === 'VEVENT');
   const own = new Set(email.split(/[,、\s]+/));
   const targets = new Map();
-  let hasAttendees = false;
   for (const event of events) {
-    if (event.attendee || Object.values(event.recurrences || {}).some(exception => exception.attendee)) hasAttendees = true;
     if (!event.uid || value(event.status).toUpperCase() === 'CANCELLED') continue;
     for (const item of ical.expandRecurringEvent(event, { from, to })) {
       const instance = item.event;
       if (item.isFullDay || item.start <= from || item.start > to || value(instance.status).toUpperCase() === 'CANCELLED' ||
-          !qualifies({ organizer: instance.organizer ?? event.organizer, attendee: instance.attendee ?? event.attendee }, own)) continue;
+          !qualifies(instance, event, own)) continue;
       const id = createHash('sha256').update('outlook\n' + event.uid + '\n' + item.start.toISOString()).digest('hex');
       targets.set(id, { id, subject: value(item.summary) || 'MTG', start: item.start.getTime() / 1000 });
     }
   }
+  const hasMeetingFields = targets.size > 0 || events.some(event =>
+    [event, ...Object.values(event.recurrences || {})].some(item => item.attendee || hasTeamsJoinLink(item)));
   return { meetings: [...targets.values()].sort((a, b) => a.start - b.start),
-    issue: events.length && !hasAttendees ? 'このICSには参加者情報がありません。参加者を取得するにはMacに同期したExchange予定表を選んでください。' : '' };
+    issue: events.length && !hasMeetingFields ? 'このICSには参加者情報もTeamsの参加リンクも見つかりませんでした。' : '' };
 }
 
 async function readOutlook(input, from, to, request = fetch) {
