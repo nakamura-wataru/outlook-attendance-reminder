@@ -163,6 +163,7 @@ static void CheckSummaryAlignment(ReminderController *manager) {
 @property (getter=isAllDay) BOOL allDay;
 @property EKEventStatus status;
 @property NSDate *startDate;
+@property NSDate *endDate;
 @property NSString *title;
 @property NSString *calendarItemExternalIdentifier;
 @property NSString *eventIdentifier;
@@ -212,6 +213,7 @@ static void CheckMeetings(void) {
 
     NSDate *now = [NSDate dateWithTimeIntervalSince1970:1800000000];
     event.startDate = [now dateByAddingTimeInterval:300]; event.title = @"開発定例"; event.calendarItemExternalIdentifier = @"series";
+    event.endDate = [event.startDate dateByAddingTimeInterval:1800];
     MeetingStoreProbe *store = [MeetingStoreProbe new]; store.events = @[event, event];
     NSString *suite = [@"meeting-reminder-test-" stringByAppendingString:NSUUID.UUID.UUIDString];
     NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
@@ -222,21 +224,37 @@ static void CheckMeetings(void) {
         return attempts > 1;
     };
     EKEventStore *calendar = (EKEventStore *)store;
-    int (^deliver)(NSDate *) = ^int(NSDate *when) {
-        NSArray *targets = UpcomingMeetings(calendar, when, MeetingLeadTime, @{});
-        return DeliverMeetingReminders(targets, when, defaults, send);
+    int (^deliver)(NSDate *, BOOL) = ^int(NSDate *when, BOOL displayAwake) {
+        NSArray *targets = MeetingsInWindow(calendar, when, MeetingLeadTime, @{});
+        return DeliverMeetingReminders(targets, when, defaults, displayAwake, send);
     };
-    Check(deliver([now dateByAddingTimeInterval:-1]) == 0 && attempts == 0, @"Wait until five minutes before the start");
-    Check(deliver(now) != 0 && attempts == 1, @"A failed system submission is retriable");
-    Check(deliver(now) == 0 && attempts == 2, @"Retry and send each occurrence once");
-    deliver([now dateByAddingTimeInterval:60]);
+    Check(deliver([now dateByAddingTimeInterval:-1], YES) == 0 && attempts == 0, @"Wait until five minutes before the start");
+    Check(deliver(now, YES) != 0 && attempts == 1, @"A failed system submission is retriable");
+    Check(deliver(now, YES) == 0 && attempts == 2, @"Retry and send each occurrence once");
+    deliver([now dateByAddingTimeInterval:60], YES);
     Check(attempts == 2, @"Duplicate copies and later polling do not send twice");
     event.startDate = [now dateByAddingTimeInterval:86400];
-    deliver([event.startDate dateByAddingTimeInterval:-60]);
+    event.endDate = [event.startDate dateByAddingTimeInterval:1800];
+    deliver([event.startDate dateByAddingTimeInterval:-60], YES);
     Check(attempts == 3, @"A later occurrence can notify on wake before it starts");
-    event.startDate = now;
-    deliver(now);
-    Check(attempts == 3, @"A past or already-started occurrence is not sent on wake");
+    event.startDate = [now dateByAddingTimeInterval:2 * 86400];
+    event.endDate = [event.startDate dateByAddingTimeInterval:1800];
+    deliver([event.startDate dateByAddingTimeInterval:-300], NO);
+    Check(attempts == 3, @"A dark wake leaves the reminder pending");
+    deliver(event.startDate, YES);
+    deliver([event.startDate dateByAddingTimeInterval:60], YES);
+    Check(attempts == 4, @"Waking exactly at start sends only once");
+    event.startDate = [now dateByAddingTimeInterval:3 * 86400];
+    event.endDate = [event.startDate dateByAddingTimeInterval:2 * 86400];
+    deliver([event.startDate dateByAddingTimeInterval:60], YES);
+    deliver([event.endDate dateByAddingTimeInterval:-1], YES);
+    Check(attempts == 5, @"Waking during a meeting sends once even if it spans several days");
+    event.calendarItemExternalIdentifier = @"missed";
+    NSArray *inProgress = MeetingsInWindow(calendar, [event.endDate dateByAddingTimeInterval:-1], MeetingLeadTime, @{});
+    Check(inProgress.count == 1, @"A meeting still in progress remains eligible");
+    DeliverMeetingReminders(inProgress, event.endDate, defaults, YES, send);
+    deliver([event.endDate dateByAddingTimeInterval:1], YES);
+    Check(attempts == 5, @"A meeting ending during the fetch or before wake is never submitted");
     [defaults removePersistentDomainForName:suite];
     puts("PASS: meeting participants, room filters, recurrence, timing and retry through the notification path");
 }

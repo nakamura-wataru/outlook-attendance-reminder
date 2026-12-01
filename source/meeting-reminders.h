@@ -1,4 +1,5 @@
 #import <EventKit/EventKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <UserNotifications/UserNotifications.h>
 #import <CommonCrypto/CommonDigest.h>
 
@@ -71,7 +72,7 @@ static NSString *MeetingOccurrenceKey(EKEvent *event) {
     return [[NSData dataWithBytes:digest length:sizeof(digest)] base64EncodedStringWithOptions:0];
 }
 
-static NSArray<NSDictionary *> *UpcomingMeetings(EKEventStore *store, NSDate *now, NSTimeInterval horizon, NSDictionary *notified) {
+static NSArray<NSDictionary *> *MeetingsInWindow(EKEventStore *store, NSDate *now, NSTimeInterval horizon, NSDictionary *notified) {
     NSDate *last = [now dateByAddingTimeInterval:horizon];
     NSArray *calendars = [[store calendarsForEntityType:EKEntityTypeEvent] filteredArrayUsingPredicate:
         [NSPredicate predicateWithFormat:@"type == %d", EKCalendarTypeExchange]];
@@ -81,12 +82,13 @@ static NSArray<NSDictionary *> *UpcomingMeetings(EKEventStore *store, NSDate *no
     NSMutableSet *seen = [NSMutableSet setWithArray:notified.allKeys];
     NSArray *events = [[store eventsMatchingPredicate:range] sortedArrayUsingSelector:@selector(compareStartDateWithEvent:)];
     for (EKEvent *event in events) {
-        if ([event.startDate compare:now] != NSOrderedDescending || [event.startDate compare:last] == NSOrderedDescending || !IsMeeting(event)) continue;
+        NSDate *end = event.endDate ?: event.startDate;
+        if ([end compare:now] != NSOrderedDescending || [event.startDate compare:last] == NSOrderedDescending || !IsMeeting(event)) continue;
         NSString *key = MeetingOccurrenceKey(event);
         if (!key || [seen containsObject:key]) continue;
         [seen addObject:key];
         [meetings addObject:@{@"id": key, @"subject": event.title.length ? event.title : @"MTG",
-                             @"start": event.startDate, @"due": [event.startDate dateByAddingTimeInterval:-MeetingLeadTime]}];
+                             @"start": event.startDate, @"end": end, @"due": [event.startDate dateByAddingTimeInterval:-MeetingLeadTime]}];
     }
     return meetings;
 }
@@ -115,18 +117,32 @@ static NSArray<NSDictionary *> *OutlookLinkMeetings(NSTimeInterval horizon, NSDi
     for (NSDictionary *item in result[@"meetings"]) {
         if (history[item[@"id"]]) continue;
         NSDate *start = [NSDate dateWithTimeIntervalSince1970:[item[@"start"] doubleValue]];
-        [meetings addObject:@{@"id": item[@"id"], @"subject": item[@"subject"], @"start": start,
+        NSDate *end = [NSDate dateWithTimeIntervalSince1970:[(item[@"end"] ?: item[@"start"]) doubleValue]];
+        [meetings addObject:@{@"id": item[@"id"], @"subject": item[@"subject"], @"start": start, @"end": end,
                              @"due": [start dateByAddingTimeInterval:-MeetingLeadTime]}];
     }
     return meetings;
 }
 
+static BOOL MeetingDisplayAwake(void) {
+    // A dark wake can run the LaunchAgent while all displays are still asleep.
+    CGDirectDisplayID displays[32];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(32, displays, &count) != kCGErrorSuccess) return NO;
+    for (uint32_t i = 0; i < count; i++) if (!CGDisplayIsAsleep(displays[i])) return YES;
+    return NO;
+}
+
 static NSString *const MeetingHistory = @"notifiedMeetingOccurrences";
-static int DeliverMeetingReminders(NSArray *meetings, NSDate *now, NSUserDefaults *defaults,
+static int DeliverMeetingReminders(NSArray *meetings, NSDate *now, NSUserDefaults *defaults, BOOL displayAwake,
                                   BOOL (^send)(UNNotificationRequest *)) {
+    if (!displayAwake) return 0;
     NSMutableDictionary *history = [[defaults dictionaryForKey:MeetingHistory] mutableCopy] ?: [NSMutableDictionary dictionary];
     NSUInteger previousCount = history.count;
-    for (NSString *key in history.allKeys) if ([history[key] doubleValue] < now.timeIntervalSince1970 - 86400) [history removeObjectForKey:key];
+    NSSet *current = [NSSet setWithArray:[meetings valueForKey:@"id"]];
+    for (NSString *key in history.allKeys) {
+        if ([history[key] doubleValue] < now.timeIntervalSince1970 - 86400 && ![current containsObject:key]) [history removeObjectForKey:key];
+    }
     if (history.count != previousCount) [defaults setObject:history forKey:MeetingHistory];
     NSDateFormatter *time = [NSDateFormatter new];
     time.timeZone = [NSTimeZone timeZoneWithName:@"Asia/Tokyo"];
@@ -134,14 +150,14 @@ static int DeliverMeetingReminders(NSArray *meetings, NSDate *now, NSUserDefault
     int result = 0;
     for (NSDictionary *meeting in meetings) {
         NSTimeInterval untilStart = [meeting[@"start"] timeIntervalSinceDate:now];
-        if (history[meeting[@"id"]] || untilStart <= 0 || untilStart > MeetingLeadTime) continue;
+        if (history[meeting[@"id"]] || untilStart > MeetingLeadTime || [meeting[@"end"] timeIntervalSinceDate:now] <= 0) continue;
         UNMutableNotificationContent *content = [UNMutableNotificationContent new];
         content.title = [NSString stringWithFormat:@"MTGのお知らせ · %@開始", [time stringFromDate:meeting[@"start"]]];
         content.body = meeting[@"subject"];
         content.sound = UNNotificationSound.defaultSound;
         UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:meeting[@"id"] content:content trigger:nil];
         if (!send(request)) { result = 1; continue; }
-        history[meeting[@"id"]] = @(now.timeIntervalSince1970);
+        history[meeting[@"id"]] = @([meeting[@"end"] timeIntervalSince1970]);
         [defaults setObject:history forKey:MeetingHistory];
     }
     return result;
@@ -155,9 +171,9 @@ static int CheckMeetingReminders(void) {
         if (issue) return 1;
     } else {
         if (!MeetingCalendarAllowed()) return 1;
-        meetings = UpcomingMeetings([EKEventStore new], NSDate.date, MeetingLeadTime, @{});
+        meetings = MeetingsInWindow([EKEventStore new], NSDate.date, MeetingLeadTime, @{});
     }
-    return DeliverMeetingReminders(meetings, NSDate.date, NSUserDefaults.standardUserDefaults, ^BOOL(UNNotificationRequest *request) {
+    return DeliverMeetingReminders(meetings, NSDate.date, NSUserDefaults.standardUserDefaults, MeetingDisplayAwake(), ^BOOL(UNNotificationRequest *request) {
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         __block BOOL accepted = NO;
         [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:^(NSError *error) {

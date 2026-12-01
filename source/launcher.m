@@ -224,6 +224,7 @@ static NSString *TemporarySettingsFile(NSDictionary *settings) {
         status = self.outlookEmail.length
             ? @"開始5分前に通知します。ICSに出席者欄がない予定は、Teamsの参加リンクで判定します。"
             : @"Macに同期したExchange予定表を使います。通知は開始5分前です。";
+        status = [status stringByAppendingString:@"\nスリープから復帰すると、終了前の未通知のMTGもお知らせします。"];
     }
     self.meetingStatus.stringValue = view[@"meetingStatus"] ?: status;
     NSDictionary *meeting = view[@"nextMeeting"];
@@ -268,8 +269,9 @@ static NSString *TemporarySettingsFile(NSDictionary *settings) {
             result[@"meetingStatus"] = issue;
         } else {
             NSDictionary *history = [NSUserDefaults.standardUserDefaults dictionaryForKey:MeetingHistory] ?: @{};
-            NSArray *targets = useLink ? OutlookLinkMeetings(8 * 86400, history, &issue) : UpcomingMeetings([EKEventStore new], NSDate.date, 8 * 86400, history);
-            NSDictionary *meeting = targets.firstObject;
+            NSArray *targets = useLink ? OutlookLinkMeetings(8 * 86400, history, &issue) : MeetingsInWindow([EKEventStore new], NSDate.date, 8 * 86400, history);
+            NSPredicate *future = [NSPredicate predicateWithFormat:@"start > %@", NSDate.date];
+            NSDictionary *meeting = [targets filteredArrayUsingPredicate:future].firstObject;
             if (meeting) {
                 NSISO8601DateFormatter *iso = [NSISO8601DateFormatter new];
                 iso.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
@@ -1128,7 +1130,7 @@ static NSString *TemporarySettingsFile(NSDictionary *settings) {
     self.recorderStatus.stringValue = @"画面の読み込みが停止しました。「再読み込み」で開き直してください。";
 }
 - (void)help:(id)sender {
-    [self showMessage:@"右上の歯車から設定を開き、「通知の予定を設定」で月〜金の出勤・退勤時刻を入力してください。出勤は5分前、退勤は予定時刻に通知します。通知の停止・再開と表示テストも設定から行えます。\n\n設定の「MTGのお知らせ」で「通知を開始」を押し、OutlookのICSリンクと自分のメールアドレスを登録します。Macに同期したExchange予定表も選べます。自分以外の参加者がいる予定を開始5分前に通知します。Room・会議室は参加者に含めません。ICSに出席者欄がない予定は、Teamsの参加リンクがあれば通知します。\n\nポモドーロは「開始」で集中と休憩を繰り返します。各モードは、お知らせの「続ける」を押してからタイマーが始まります。「一時停止」「再開」で中断・再開し、「終了」で止められます。時間の変更は設定の「ポモドーロ」から行います。\n\n「KING OF TIMEで打刻」や通知の「打刻画面を開く」から、公式の打刻画面を表示します。まだ仕事中なら通知の再通知を選べます。"];
+    [self showMessage:@"右上の歯車から設定を開き、「通知の予定を設定」で月〜金の出勤・退勤時刻を入力してください。出勤は5分前、退勤は予定時刻に通知します。通知の停止・再開と表示テストも設定から行えます。\n\n設定の「MTGのお知らせ」で「通知を開始」を押し、OutlookのICSリンクと自分のメールアドレスを登録します。Macに同期したExchange予定表も選べます。自分以外の参加者がいる予定を開始5分前に通知します。スリープ中に通知時刻を過ぎた場合は、復帰後もMTGの終了前なら一度だけ通知します。Room・会議室は参加者に含めません。ICSに出席者欄がない予定は、Teamsの参加リンクがあれば通知します。\n\nポモドーロは「開始」で集中と休憩を繰り返します。各モードは、お知らせの「続ける」を押してからタイマーが始まります。「一時停止」「再開」で中断・再開し、「終了」で止められます。時間の変更は設定の「ポモドーロ」から行います。\n\n「KING OF TIMEで打刻」や通知の「打刻画面を開く」から、公式の打刻画面を表示します。まだ仕事中なら通知の再通知を選べます。"];
 }
 - (NSString *)reminderMessage {
     NSString *message = @"表示テストです。再通知は予約しません。\n「打刻画面を開く」で実際のKING OF TIMEを表示します。";

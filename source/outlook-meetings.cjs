@@ -62,12 +62,12 @@ async function parseMeetings(body, email, from, to) {
   const targets = new Map();
   for (const event of events) {
     if (!event.uid || value(event.status).toUpperCase() === 'CANCELLED') continue;
-    for (const item of ical.expandRecurringEvent(event, { from, to })) {
+    for (const item of ical.expandRecurringEvent(event, { from, to, expandOngoing: true })) {
       const instance = item.event;
-      if (item.isFullDay || item.start <= from || item.start > to || value(instance.status).toUpperCase() === 'CANCELLED' ||
+      if (item.isFullDay || item.end <= from || item.start > to || value(instance.status).toUpperCase() === 'CANCELLED' ||
           !qualifies(instance, event, own)) continue;
       const id = createHash('sha256').update('outlook\n' + event.uid + '\n' + item.start.toISOString()).digest('hex');
-      targets.set(id, { id, subject: value(item.summary) || 'MTG', start: item.start.getTime() / 1000 });
+      targets.set(id, { id, subject: value(item.summary) || 'MTG', start: item.start.getTime() / 1000, end: item.end.getTime() / 1000 });
     }
   }
   const hasMeetingFields = targets.size > 0 || events.some(event =>

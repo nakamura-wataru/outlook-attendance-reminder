@@ -73,6 +73,26 @@ test('定例の開始変更を変更後の時刻で拾い、削除・古い時�
   assert.equal((await readOutlook(config, new Date('2026-11-27T02:55Z'), new Date('2026-11-27T03:00Z'), request)).meetings.length, 1);
   assert.equal((await readOutlook(config, new Date('2026-11-20T00:55Z'), new Date('2026-11-20T01:00Z'), request)).meetings.length, 0);
 });
+test('復帰時は開催中の単発・定例・時間変更した回を終了直前まで取得する', async () => {
+  const entries = [
+    event('single', ['DESCRIPTION:' + teams]),
+    event('weekly', [host, person, 'RRULE:FREQ=WEEKLY;COUNT=3']).replaceAll('20261127', '20261113'),
+    event('moved', [host, person, 'RRULE:FREQ=WEEKLY;COUNT=3']).replaceAll('20261127', '20261113'),
+    event('moved', ['RECURRENCE-ID:20261127T010000Z']).replace('DTSTART:20261127T010000Z', 'DTSTART:20261127T010500Z')
+  ];
+  const at = async time => {
+    const start = new Date('2026-11-27T' + time + 'Z');
+    return (await readOutlook(config, start, new Date(+start + 300000), () => new Response(body(entries)))).meetings;
+  };
+  const before = await at('00:55:00');
+  const onTime = await at('01:00:00');
+  assert.deepEqual(onTime.filter(x => x.subject !== 'moved'), before);
+  const ongoing = await at('01:29:59');
+  assert.deepEqual(ongoing, onTime);
+  assert.deepEqual(ongoing.map(x => x.subject).sort(), ['moved', 'single', 'weekly']);
+  assert.ok(ongoing.every(x => x.end === Date.parse('2026-11-27T01:30:00Z') / 1000));
+  assert.deepEqual(await at('01:30:00'), []);
+});
 test('OutlookのHTTPS・webcalリンクを受け付け、未知のURLやHTMLは取得しない', async () => {
   assert.equal(connection({ ...config, url: config.url.replace('https:', 'webcal:') }).url, config.url);
   for (const url of ['https://outlook.office.com.example.invalid/a.ics', 'https://outlook.office.com/a.html', 'http://outlook.office.com/a.ics']) {
