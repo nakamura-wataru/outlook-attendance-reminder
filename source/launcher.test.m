@@ -103,8 +103,10 @@
 @end
 @interface ManagerWindowProbe : ScheduleWindowProbe
 @property NSDictionary *submittedOutlook;
+@property NSUserDefaults *meetingDefaults;
 @end
 @implementation ManagerWindowProbe
+- (NSUserDefaults *)meetingPreferences { return self.meetingDefaults; }
 - (void)authorizeMeetings:(NSDictionary *)link { self.submittedOutlook = link; }
 - (void)runCommand:(NSString *)command input:(NSString *)input completion:(void (^)(BOOL, NSString *))completion {
     if ([command isEqualToString:@"ensure"]) completion(YES, @"");
@@ -371,6 +373,17 @@ int main(void) {
         Check(manager.pomodoroStopButton.hidden, @"An idle Pomodoro does not display an end action");
         [gear performClick:nil]; NSWindow *settings = manager.settingsWindow;
         Check(settings.visible, @"The gear opens settings");
+        NSString *meetingPrefsSuite = [@"meeting-placement-" stringByAppendingString:NSUUID.UUID.UUIDString];
+        manager.meetingDefaults = [[NSUserDefaults alloc] initWithSuiteName:meetingPrefsSuite];
+        Check(![manager centerMeetingNotifications] && manager.meetingPlacement.indexOfSelectedItem == 0,
+              @"Existing installs continue to use the upper-right banner by default");
+        [manager.meetingPlacement selectItemAtIndex:1];
+        [manager.meetingPlacement sendAction:manager.meetingPlacement.action to:manager.meetingPlacement.target];
+        Check([[[NSUserDefaults alloc] initWithSuiteName:meetingPrefsSuite] boolForKey:MeetingCenterPreference],
+              @"Changing the actual position control persists the choice for the worker");
+        Check(ButtonForAction(settings.contentView, @selector(testMeetingNotification:)) != nil,
+              @"The selected position can be previewed independently of the Outlook connection");
+        [manager.meetingDefaults removePersistentDomainForName:meetingPrefsSuite];
         NSButton *meetingButton = ButtonForAction(settings.contentView, @selector(toggleMeetings:));
         Check([meetingButton.title isEqual:@"通知を開始"], @"Settings provides a separate opt-in for meetings");
         [meetingButton performClick:nil];

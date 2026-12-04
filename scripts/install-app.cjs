@@ -65,6 +65,7 @@ function makeBundle(app, identifier, name, version, launcher) {
 <key>CFBundleShortVersionString</key><string>${xml(version)}</string>
 ${identifier === bundleIdentifier ? '<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>com.outlook-attendance-reminder.notification</string><key>CFBundleURLSchemes</key><array><string>outlook-attendance-reminder</string></array></dict></array>' : ''}
 ${identifier === bundleIdentifier ? '<key>NSCalendarsFullAccessUsageDescription</key><string>参加者のいるMTGを見つけて開始前に通知します。</string><key>NSCalendarsUsageDescription</key><string>参加者のいるMTGを見つけて開始前に通知します。</string>' : ''}
+${identifier === 'com.outlook-attendance-reminder.meeting' ? '<key>LSUIElement</key><true/>' : ''}
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSLocationUsageDescription</key><string>KING OF TIMEの公式打刻画面で、勤務先が位置情報を必要とする場合に使用します。</string>
@@ -95,7 +96,7 @@ function buildApp(app, runtime, arch) {
   fs.copyFileSync(path.join(runtime, 'LICENSE'), path.join(runtimeDir, 'LICENSE'));
   fs.chmodSync(path.join(runtimeDir, 'node'), 0o755);
   command('/usr/bin/codesign', ['--force', '--sign', '-', path.join(runtimeDir, 'node')]);
-  for (const [kind, name] of [['start', '出勤リマインダー'], ['end', '退勤リマインダー']]) {
+  for (const [kind, name] of [['start', '出勤リマインダー'], ['end', '退勤リマインダー'], ['meeting', 'MTGのお知らせ']]) {
     const notification = path.join(resources, 'reminders', `${name}.app`);
     makeBundle(notification, `com.outlook-attendance-reminder.${kind}`, name, version, launcher);
     command('/usr/bin/codesign', ['--force', '--sign', '-', notification]);

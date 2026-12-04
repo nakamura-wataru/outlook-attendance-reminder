@@ -41,12 +41,13 @@ test('リンクをインストール先として使わない', t => {
   fs.mkdirSync(real); fs.symlinkSync(real, app);
   assert.throws(() => assertOwnedApp(app), /リンク/);
 });
-test('メインと出勤・退勤のアプリにFinder用アイコンを同梱する', t => {
+test('メインと通知用のアプリにFinder用アイコンを同梱する', t => {
   const dir = fixture(t), launcher = path.join(dir, 'launcher'); fs.writeFileSync(launcher, 'fixture');
-  for (const suffix of ['app', 'start', 'end']) {
+  for (const suffix of ['app', 'start', 'end', 'meeting']) {
     const app = path.join(dir, `${suffix}.app`);
     makeBundle(app, `com.outlook-attendance-reminder.${suffix}`, '打刻リマインダー', 'test', launcher);
     const info = fs.readFileSync(path.join(app, 'Contents/Info.plist'), 'utf8');
+    if (suffix === 'meeting') assert.match(info, /<key>LSUIElement<\/key><true\/>/);
     const iconName = info.match(/<key>CFBundleIconFile<\/key><string>([^<]+)<\/string>/)?.[1];
     assert.ok(iconName, 'Finder can resolve an icon from the bundle metadata');
     const icon = fs.readFileSync(path.join(app, 'Contents/Resources', iconName));

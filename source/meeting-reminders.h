@@ -163,7 +163,7 @@ static int DeliverMeetingReminders(NSArray *meetings, NSDate *now, NSUserDefault
     return result;
 }
 
-static int CheckMeetingReminders(void) {
+static int CheckMeetingReminders(BOOL (^send)(UNNotificationRequest *)) {
     NSArray *meetings;
     if ([NSProcessInfo.processInfo.arguments containsObject:@"--outlook-ics"]) {
         NSString *issue = nil;
@@ -173,13 +173,5 @@ static int CheckMeetingReminders(void) {
         if (!MeetingCalendarAllowed()) return 1;
         meetings = MeetingsInWindow([EKEventStore new], NSDate.date, MeetingLeadTime, @{});
     }
-    return DeliverMeetingReminders(meetings, NSDate.date, NSUserDefaults.standardUserDefaults, MeetingDisplayAwake(), ^BOOL(UNNotificationRequest *request) {
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        __block BOOL accepted = NO;
-        [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:^(NSError *error) {
-            accepted = error == nil;
-            dispatch_semaphore_signal(done);
-        }];
-        return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0 && accepted;
-    });
+    return DeliverMeetingReminders(meetings, NSDate.date, NSUserDefaults.standardUserDefaults, MeetingDisplayAwake(), send);
 }
