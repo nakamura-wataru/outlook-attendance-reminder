@@ -100,3 +100,20 @@ test('OutlookのHTTPS・webcalリンクを受け付け、未知のURLやHTMLは�
   }
   await assert.rejects(readOutlook(config, from, to, () => new Response('<html>sign in</html>')), /ICS予定表/);
 });
+
+test('全文一致と含むは出席者欄がない予定だけに適用し、変更回の実際の件名を使う', async () => {
+  const recurring = event('series', ['RRULE:FREQ=WEEKLY;COUNT=3']).replaceAll('20261127', '20261113');
+  const requested = event('team', []).replace('SUMMARY:team', 'SUMMARY:チーム長定例');
+  const related = event('team-prep', []).replace('SUMMARY:team-prep', 'SUMMARY:チーム長定例の準備');
+  const oneOnOne = event('series', ['RECURRENCE-ID:20261127T010000Z']).replace('SUMMARY:series', 'SUMMARY:架空の １ＯＮ１');
+  const entries = [
+    requested, related, recurring, oneOnOne, event('1on1 個人予定', [host, self]),
+    event('1on1 会議室のみ', [host, 'ATTENDEE;CUTYPE=ROOM:mailto:room@example.com']),
+    event('1on1 辞退', ['ORGANIZER:mailto:other@example.com', 'ATTENDEE;PARTSTAT=DECLINED:mailto:me@example.com']),
+    event('1on1 キャンセル', ['STATUS:CANCELLED']), event('他の予定', [])
+  ];
+  const subjectRules = { exact: ['チーム長定例'], contains: ['', ' 1on1 ', '   '] };
+  const result = await readOutlook({ ...config, subjectRules }, from, to, () => new Response(body(entries)));
+  assert.deepEqual(result.meetings.map(item => item.subject).sort(), ['チーム長定例', '架空の １ＯＮ１'].sort());
+  assert.equal(result.issue, '');
+});

@@ -269,7 +269,7 @@ static NSDictionary *ReadMeetingPanelInput(NSString *name) {
     NSString *status = @"OutlookのMTGを開始5分前に通知します。";
     if (self.meetingsEnabled) {
         status = self.outlookEmail.length
-            ? @"開始5分前に通知します。ICSに出席者欄がない予定は、Teamsの参加リンクで判定します。"
+            ? @"開始5分前に通知します。出席者欄がない予定は、Teamsの参加リンクや登録した件名で判定します。"
             : @"Macに同期したExchange予定表を使います。通知は開始5分前です。";
         status = [status stringByAppendingString:@"\nスリープから復帰すると、終了前の未通知のMTGもお知らせします。"];
     }
@@ -616,6 +616,72 @@ static NSDictionary *ReadMeetingPanelInput(NSString *name) {
         finish(@"Macの「インターネットアカウント」でExchangeのカレンダーを有効にしてください。");
     });
 }
+- (void)presentOutlookSubjectRules:(NSDictionary *)rules error:(NSString *)error {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"通知する件名を設定";
+    alert.icon = [self clockImage];
+    NSString *instructions = @"Outlookの公開予定表で参加者欄がない予定に適用します。件名を1行に1件ずつ入力してください。";
+    alert.informativeText = error.length ? [instructions stringByAppendingFormat:@"\n\n%@", error] : instructions;
+    NSStackView *fields = [self verticalStack:8];
+    fields.frame = NSMakeRect(0, 0, 400, 218);
+    NSMutableDictionary<NSString *, NSTextView *> *editors = [NSMutableDictionary dictionary];
+    NSArray *modes = @[@"exact", @"contains"];
+    NSArray *labels = @[@"全文一致", @"含む"];
+    for (NSUInteger index = 0; index < modes.count; index++) {
+        NSString *mode = modes[index], *label = labels[index];
+        [fields addArrangedSubview:[self label:label size:13 strong:YES muted:NO]];
+        NSScrollView *scroll = [NSTextView scrollableTextView];
+        scroll.borderType = NSBezelBorder;
+        NSTextView *editor = (NSTextView *)scroll.documentView;
+        editor.richText = NO;
+        editor.automaticQuoteSubstitutionEnabled = NO;
+        editor.automaticDashSubstitutionEnabled = NO;
+        editor.automaticTextReplacementEnabled = NO;
+        editor.automaticSpellingCorrectionEnabled = NO;
+        editor.font = [NSFont systemFontOfSize:14];
+        editor.textContainerInset = NSMakeSize(4, 6);
+        editor.accessibilityLabel = label;
+        editor.string = rules[mode] ?: @"";
+        editors[mode] = editor;
+        [fields addArrangedSubview:scroll];
+        [scroll.widthAnchor constraintEqualToConstant:400].active = YES;
+        [scroll.heightAnchor constraintEqualToConstant:86].active = YES;
+    }
+    alert.accessoryView = fields;
+    NSButton *save = [alert addButtonWithTitle:@"保存"];
+    NSButton *cancel = [alert addButtonWithTitle:@"キャンセル"];
+    editors[@"exact"].nextKeyView = editors[@"contains"];
+    editors[@"contains"].nextKeyView = save;
+    save.nextKeyView = cancel;
+    cancel.nextKeyView = editors[@"exact"];
+    alert.window.initialFirstResponder = editors[@"exact"];
+    [alert beginSheetModalForWindow:self.settingsWindow completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertFirstButtonReturn) return;
+        NSDictionary *values = @{@"exact": editors[@"exact"].string, @"contains": editors[@"contains"].string};
+        NSString *input = TemporaryJSONFile(values, @"tokitomo-settings-");
+        if (!input) {
+            [self presentOutlookSubjectRules:values error:@"件名の設定を保存できませんでした。"];
+            return;
+        }
+        [self runCommand:@"save-outlook-subject-rules" input:input completion:^(BOOL ok, NSString *message) {
+            unlink(input.fileSystemRepresentation);
+            if (ok) [self refreshStatus];
+            else [self presentOutlookSubjectRules:values error:message];
+        }];
+    }];
+}
+- (void)configureOutlookSubjects:(id)sender {
+    [self runCommand:@"outlook-subject-rules" input:nil completion:^(BOOL ok, NSString *message) {
+        if (!ok) { [self showMessage:message]; return; }
+        NSDictionary *saved = [NSJSONSerialization JSONObjectWithData:[message dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+        if (![saved isKindOfClass:NSDictionary.class]) { [self showMessage:@"件名の設定を読み取れませんでした。"]; return; }
+        NSMutableDictionary *rules = [NSMutableDictionary dictionary];
+        for (NSString *mode in @[@"exact", @"contains"]) {
+            if ([saved[mode] isKindOfClass:NSArray.class]) rules[mode] = [saved[mode] componentsJoinedByString:@"\n"];
+        }
+        [self presentOutlookSubjectRules:rules error:nil];
+    }];
+}
 - (void)changeMeetingPlacement:(NSPopUpButton *)sender {
     BOOL centered = sender.indexOfSelectedItem == 1;
     [[self meetingPreferences] setBool:centered forKey:MeetingCenterPreference];
@@ -691,7 +757,9 @@ static NSDictionary *ReadMeetingPanelInput(NSString *name) {
         [meetings addArrangedSubview:placement];
         NSButton *meetingTest = [self button:@"表示をテスト" selector:@selector(testMeetingNotification:)];
         meetingTest.toolTip = @"選んだ位置にサンプルのMTG通知を表示します";
-        NSStackView *meetingActions = [NSStackView stackViewWithViews:@[self.meetingButton, meetingTest]];
+        NSButton *subjectRules = [self button:@"通知する件名を設定" selector:@selector(configureOutlookSubjects:)];
+        subjectRules.toolTip = @"公開予定表に参加者欄がないとき、件名で通知する予定を指定します";
+        NSStackView *meetingActions = [NSStackView stackViewWithViews:@[self.meetingButton, meetingTest, subjectRules]];
         meetingActions.spacing = actions.spacing;
         meetingActions.alignment = actions.alignment;
         [meetings addArrangedSubview:meetingActions];
@@ -1231,7 +1299,7 @@ static NSDictionary *ReadMeetingPanelInput(NSString *name) {
     self.recorderStatus.stringValue = @"画面の読み込みが停止しました。「再読み込み」で開き直してください。";
 }
 - (void)help:(id)sender {
-    [self showMessage:@"右上の歯車から設定を開き、「通知の予定を設定」で月〜金の出勤・退勤時刻を入力してください。出勤は5分前、退勤は予定時刻に通知します。通知の停止・再開と表示テストも設定から行えます。\n\n設定の「MTGのお知らせ」で「通知を開始」を押し、OutlookのICSリンクと自分のメールアドレスを登録します。Macに同期したExchange予定表も選べます。「表示位置」で右上のバナーか、確認するまで残る画面中央の通知を選べます。「表示をテスト」でサンプルを確認できます。自分以外の参加者がいる予定を開始5分前に通知します。スリープ中に通知時刻を過ぎた場合は、復帰後もMTGの終了前なら一度だけ通知します。Room・会議室は参加者に含めません。ICSに出席者欄がない予定は、Teamsの参加リンクがあれば通知します。\n\nポモドーロは「開始」で集中と休憩を繰り返します。各モードは、お知らせの「続ける」を押してからタイマーが始まります。「一時停止」「再開」で中断・再開し、「終了」で止められます。時間の変更は設定の「ポモドーロ」から行います。\n\n「KING OF TIMEで打刻」や通知の「打刻画面を開く」から、公式の打刻画面を表示します。まだ仕事中なら通知の再通知を選べます。"];
+    [self showMessage:@"右上の歯車から設定を開き、「通知の予定を設定」で月〜金の出勤・退勤時刻を入力してください。出勤は5分前、退勤は予定時刻に通知します。通知の停止・再開と表示テストも設定から行えます。\n\n設定の「MTGのお知らせ」で「通知を開始」を押し、OutlookのICSリンクと自分のメールアドレスを登録します。Macに同期したExchange予定表も選べます。「表示位置」で右上のバナーか、確認するまで残る画面中央の通知を選べます。「表示をテスト」でサンプルを確認できます。自分以外の参加者がいる予定を開始5分前に通知します。スリープ中に通知時刻を過ぎた場合は、復帰後もMTGの終了前なら一度だけ通知します。Room・会議室は参加者に含めません。ICSに出席者欄がない場合は、Teamsリンクのある予定や「通知する件名を設定」に一致する予定も通知します。\n\nポモドーロは「開始」で集中と休憩を繰り返します。各モードは、お知らせの「続ける」を押してからタイマーが始まります。「一時停止」「再開」で中断・再開し、「終了」で止められます。時間の変更は設定の「ポモドーロ」から行います。\n\n「KING OF TIMEで打刻」や通知の「打刻画面を開く」から、公式の打刻画面を表示します。まだ仕事中なら通知の再通知を選べます。"];
 }
 - (NSString *)reminderMessage {
     NSString *message = @"表示テストです。再通知は予約しません。\n「打刻画面を開く」で実際のKING OF TIMEを表示します。";

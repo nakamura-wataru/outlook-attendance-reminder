@@ -4,6 +4,7 @@ const ical = require('node-ical');
 const outlookHosts = new Set(['outlook.office365.com', 'outlook.office.com', 'outlook.live.com']);
 const maxBytes = 16 * 1024 * 1024;
 const value = property => typeof property === 'string' ? property : property?.val || '';
+const subjectKey = subject => subject.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 const addressOf = person => value(person).trim().replace(/^mailto:/i, '').toLowerCase();
 const roomLabel = input => /会議室|Room(?![a-z])|(?:^|[^a-zA-Z]|[Cc]onference|[Mm]eeting|[Bb]oard|[Zz]oom)[Rr][Oo][Oo][Mm](?![a-z])/.test(String(input || '').normalize('NFKC').split('@')[0]);
 class OutlookError extends Error {}
@@ -35,9 +36,9 @@ function hasTeamsJoinLink(instance, series = instance) {
   });
 }
 
-function qualifies(instance, series, own) {
+function qualifies(instance, series, own, matchesSubject) {
   const attendee = instance.attendee ?? series.attendee;
-  if (attendee == null) return hasTeamsJoinLink(instance, series);
+  if (attendee == null) return matchesSubject || hasTeamsJoinLink(instance, series);
   const attendees = [].concat(attendee);
   if (!attendees.length) return false;
   const organizer = instance.organizer ?? series.organizer;
@@ -54,23 +55,30 @@ function qualifies(instance, series, own) {
   });
 }
 
-async function parseMeetings(body, email, from, to) {
+async function parseMeetings(body, email, from, to, subjectRules) {
   if (!/^BEGIN:VCALENDAR\s*$/mi.test(body)) throw new OutlookError('ICS予定表を読み取れません。HTMLリンクではなくICSリンクを指定してください。');
   const data = await ical.async.parseICS(body);
   const events = Object.values(data).filter(event => event?.type === 'VEVENT');
   const own = new Set(email.split(/[,、\s]+/));
+  const keys = mode => Array.isArray(subjectRules?.[mode])
+    ? subjectRules[mode].filter(rule => typeof rule === 'string').map(subjectKey).filter(Boolean) : [];
+  const exact = new Set(keys('exact'));
+  const contains = keys('contains');
   const targets = new Map();
   for (const event of events) {
     if (!event.uid || value(event.status).toUpperCase() === 'CANCELLED') continue;
     for (const item of ical.expandRecurringEvent(event, { from, to, expandOngoing: true })) {
       const instance = item.event;
+      const subject = value(item.summary);
+      const key = subjectKey(subject);
+      const matchesSubject = exact.has(key) || contains.some(rule => key.includes(rule));
       if (item.isFullDay || item.end <= from || item.start > to || value(instance.status).toUpperCase() === 'CANCELLED' ||
-          !qualifies(instance, event, own)) continue;
+          !qualifies(instance, event, own, matchesSubject)) continue;
       const id = createHash('sha256').update('outlook\n' + event.uid + '\n' + item.start.toISOString()).digest('hex');
-      targets.set(id, { id, subject: value(item.summary) || 'MTG', start: item.start.getTime() / 1000, end: item.end.getTime() / 1000 });
+      targets.set(id, { id, subject: subject || 'MTG', start: item.start.getTime() / 1000, end: item.end.getTime() / 1000 });
     }
   }
-  const hasMeetingFields = targets.size > 0 || events.some(event =>
+  const hasMeetingFields = targets.size > 0 || exact.size > 0 || contains.length > 0 || events.some(event =>
     [event, ...Object.values(event.recurrences || {})].some(item => item.attendee || hasTeamsJoinLink(item)));
   return { meetings: [...targets.values()].sort((a, b) => a.start - b.start),
     issue: events.length && !hasMeetingFields ? 'このICSには参加者情報もTeamsの参加リンクも見つかりませんでした。' : '' };
@@ -88,7 +96,7 @@ async function readOutlook(input, from, to, request = fetch) {
       if (size > maxBytes) throw new Error();
       chunks.push(chunk);
     }
-    return await parseMeetings(Buffer.concat(chunks).toString('utf8'), config.email, from, to);
+    return await parseMeetings(Buffer.concat(chunks).toString('utf8'), config.email, from, to, input.subjectRules);
   } catch (error) {
     if (error instanceof OutlookError) throw error;
     throw new OutlookError('Outlook予定表を取得できませんでした。ICSリンクとネットワーク接続を確認してください。');

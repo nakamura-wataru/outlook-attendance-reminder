@@ -186,3 +186,29 @@ test('Outlook接続は検証後に保存し、URLを概要や起動引数に含�
   f.manager.activateMeetingSource(null);
   assert.equal(fs.existsSync(file), false);
 });
+
+test('保存した件名条件を通知と次回表示の両方に使い、空欄の保存で解除する', async t => {
+  const fetch = () => new Response([
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'BEGIN:VEVENT', 'UID:fixture',
+    'DTSTART:20261013T003400Z', 'DTEND:20261013T010000Z', 'SUMMARY:チーム長定例',
+    'END:VEVENT', 'END:VCALENDAR'
+  ].join('\r\n'));
+  const f = fixture(t, { fetch, now: () => now });
+  assert.deepEqual(f.manager.outlookSubjectRules(), { exact: [], contains: [] });
+  await f.manager.connectOutlook(f.input({ url: 'https://outlook.office.com/fixture/calendar.ics', email: 'me@example.com' }));
+  assert.equal((await f.manager.outlookTargets(300)).meetings.length, 0);
+  const input = f.input({ exact: ' チーム長定例 \r\n\r\nチーム長定例', contains: '1on1\n' });
+  f.manager.saveOutlookSubjectRules(input);
+  assert.equal(fs.existsSync(input), false);
+  assert.equal(fs.statSync(path.join(f.root, 'outlook-subject-rules.json')).mode & 0o777, 0o600);
+  assert.deepEqual(f.manager.outlookSubjectRules(), { exact: ['チーム長定例'], contains: ['1on1'] });
+  for (const horizon of [300, 8 * 86400]) {
+    assert.deepEqual((await f.manager.outlookTargets(horizon)).meetings.map(m => m.subject), ['チーム長定例']);
+  }
+  assert.throws(() => f.manager.saveOutlookSubjectRules(f.input({ exact: 1, contains: '' })), UiError);
+  assert.equal((await f.manager.outlookTargets(300)).meetings.length, 1);
+  f.manager.stopMeetings();
+  assert.deepEqual(f.manager.outlookSubjectRules().exact, ['チーム長定例']);
+  f.manager.saveOutlookSubjectRules(f.input({ exact: '', contains: '' }));
+  assert.equal((await f.manager.outlookTargets(300)).meetings.length, 0);
+});

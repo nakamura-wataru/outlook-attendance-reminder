@@ -38,14 +38,19 @@ function createManager(options = {}) {
   const meetingAgentPath = path.join(agents, `${meetingLabel}.plist`);
   const prefsPath = path.join(root, 'preferences.json'), schedulePath = path.join(root, 'schedule.json'), statePath = path.join(root, 'calendar-state.json');
   const outlookPath = path.join(root, 'outlook-meetings.json');
+  const outlookSubjectPath = path.join(root, 'outlook-subject-rules.json');
   const legacyRoot = path.join(home, 'Library/Application Support/AttendanceReminder');
   const legacyConfig = path.join(home, '.outlook-calendar-sync/config.json');
   const call = options.call || ((command, args) => spawnSync(command, args, { encoding: 'utf8', timeout: 20000 }));
   const json = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } };
   function ensureRoot() { fs.mkdirSync(root, { recursive: true, mode: 0o700 }); fs.chmodSync(root, 0o700); }
   function atomic(file, data) {
-    ensureRoot(); fs.writeFileSync(`${file}.tmp`, JSON.stringify(data), { mode: 0o600 });
-    fs.renameSync(`${file}.tmp`, file); fs.chmodSync(file, 0o600);
+    ensureRoot();
+    const temp = `${file}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temp, JSON.stringify(data), { mode: 0o600 });
+      fs.renameSync(temp, file);
+    } finally { fs.rmSync(temp, { force: true }); }
   }
   const loaded = () => call('/bin/launchctl', ['print', `${domain}/${label}`]).status === 0;
   const configured = () => { try { return fs.existsSync(schedulePath) && !!readSchedule(root); } catch { return false; } };
@@ -146,14 +151,29 @@ function createManager(options = {}) {
     const { connection, readOutlook } = require('./outlook-meetings.cjs');
     const config = connection({ url: input.url || json(outlookPath, {}).url, email: input.email });
     const now = new Date();
-    const { issue } = await readOutlook(config, now, new Date(now.getTime() + 8 * 86400000), options.fetch);
+    const { issue } = await readOutlook({ ...config, subjectRules: outlookSubjectRules() }, now, new Date(now.getTime() + 8 * 86400000), options.fetch);
     activateMeetingSource(config);
     return issue;
   }
   async function outlookTargets(seconds) {
     if (![300, 8 * 86400].includes(seconds)) throw new UiError('予定の取得期間が正しくありません。');
-    const now = new Date();
-    return require('./outlook-meetings.cjs').readOutlook(json(outlookPath, {}), now, new Date(now.getTime() + seconds * 1000), options.fetch);
+    const now = options.now ? options.now() : new Date();
+    const config = { ...json(outlookPath, {}), subjectRules: outlookSubjectRules() };
+    return require('./outlook-meetings.cjs').readOutlook(config, now, new Date(now.getTime() + seconds * 1000), options.fetch);
+  }
+  function outlookSubjectRules() {
+    return json(outlookSubjectPath, { exact: [], contains: [] });
+  }
+  function saveOutlookSubjectRules(file) {
+    let input;
+    try { input = JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch { throw new UiError('件名の設定を読み取れませんでした。'); }
+    finally { if (file) fs.rmSync(file, { force: true }); }
+    if (typeof input?.exact !== 'string' || typeof input?.contains !== 'string') {
+      throw new UiError('件名は1行に1件ずつ入力してください。');
+    }
+    const lines = value => [...new Set(value.split(/\r\n?|\n/).map(line => line.trim()).filter(Boolean))];
+    atomic(outlookSubjectPath, { exact: lines(input.exact), contains: lines(input.contains) });
   }
   function stopMeetings() {
     const service = `${domain}/${meetingLabel}`;
@@ -212,7 +232,7 @@ function createManager(options = {}) {
     const outlookEmail = json(outlookPath, {}).email || '';
     return { outlookEmail, configured: ready, enabled: active, meetingsEnabled: fs.existsSync(meetingAgentPath), source: 'weekly', nextReminder: active ? nextReminder(weeklyTargets(readSchedule(root), now), notified, now) : null };
   }
-  return { root, bundle, configured, enabled, start, stop, startMeetings, stopMeetings, activateMeetingSource, connectOutlook, outlookTargets, configureSchedule, schedule: () => readSchedule(root), cleanupOutlook, ensure, status, overview };
+  return { root, bundle, configured, enabled, start, stop, startMeetings, stopMeetings, activateMeetingSource, connectOutlook, outlookTargets, outlookSubjectRules, saveOutlookSubjectRules, configureSchedule, schedule: () => readSchedule(root), cleanupOutlook, ensure, status, overview };
 }
 module.exports = { createManager, makeAgent, UiError };
 if (require.main === module) {
@@ -224,6 +244,8 @@ if (require.main === module) {
     else if (command === 'start-meetings') manager.activateMeetingSource(null);
     else if (command === 'connect-outlook') { const issue = await manager.connectOutlook(process.argv[3]); if (issue) console.log(issue); }
     else if (command === 'outlook-targets') console.log(JSON.stringify(await manager.outlookTargets(Number(process.argv[3]))));
+    else if (command === 'outlook-subject-rules') console.log(JSON.stringify(manager.outlookSubjectRules()));
+    else if (command === 'save-outlook-subject-rules') manager.saveOutlookSubjectRules(process.argv[3]);
     else if (command === 'stop-meetings') manager.stopMeetings();
     else if (command === 'schedule') console.log(JSON.stringify(manager.schedule()));
     else if (command === 'overview' || command === 'overview-refresh') console.log(JSON.stringify(manager.overview()));
